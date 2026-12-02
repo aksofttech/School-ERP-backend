@@ -124,6 +124,45 @@ export class AuthService {
     }).catch(() => undefined);
   }
 
+  /**
+   * Revoke the user's refresh token using cookies when /auth/logout is called
+   * without JwtAuthGuard (e.g. when the access token has already expired).
+   */
+  async logoutFromTokens(accessToken?: string, refreshToken?: string) {
+    const candidates: Array<{ token?: string; secret: string }> = [
+      {
+        token: refreshToken,
+        secret:
+          this.configService.get<string>('auth.refreshSecret') ||
+          this.configService.get<string>('JWT_REFRESH_SECRET') ||
+          'your-refresh-secret-key',
+      },
+      {
+        token: accessToken,
+        secret:
+          this.configService.get<string>('auth.jwtSecret') ||
+          this.configService.get<string>('JWT_SECRET') ||
+          'your-secret-key',
+      },
+    ];
+
+    for (const { token, secret } of candidates) {
+      if (!token) continue;
+      try {
+        const payload = await this.jwtService.verifyAsync(token, {
+          secret,
+          ignoreExpiration: true,
+        });
+        if (payload?.sub) {
+          await this.logout(payload.sub);
+          return;
+        }
+      } catch {
+        // Ignore invalid/malformed tokens during logout cleanup
+      }
+    }
+  }
+
   async refreshToken(refreshToken: string) {
     if (!refreshToken) {
       throw new UnauthorizedException('Refresh token is required');
@@ -146,14 +185,16 @@ export class AuthService {
         throw new UnauthorizedException('User not found or inactive');
       }
 
-      if (user.refreshToken) {
-        const refreshMatches = await bcrypt.compare(
-          this.digestToken(refreshToken),
-          user.refreshToken,
-        );
-        if (!refreshMatches) {
-          throw new UnauthorizedException('Refresh token has been revoked');
-        }
+      if (!user.refreshToken) {
+        throw new UnauthorizedException('Refresh token has been revoked');
+      }
+
+      const refreshMatches = await bcrypt.compare(
+        this.digestToken(refreshToken),
+        user.refreshToken,
+      );
+      if (!refreshMatches) {
+        throw new UnauthorizedException('Refresh token has been revoked');
       }
 
       // Rotate both access and refresh tokens
@@ -216,11 +257,11 @@ export class AuthService {
     const accessExpiresIn =
       this.configService.get<string>('auth.jwtExpiresIn') ||
       this.configService.get<string>('JWT_EXPIRES_IN') ||
-      '15m';
+      '1h';
     const refreshExpiresIn =
       this.configService.get<string>('auth.refreshExpiresIn') ||
       this.configService.get<string>('JWT_REFRESH_EXPIRES_IN') ||
-      '7d';
+      '15d';
 
     const [accessToken, refreshToken] = await Promise.all([
       this.jwtService.signAsync(payload, {

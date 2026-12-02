@@ -114,6 +114,19 @@ describe('AuthService Security Hardening', () => {
     await expect(service.refreshToken(otherRefresh)).rejects.toThrow(
       UnauthorizedException,
     );
+
+    // Logged-out user with cleared refreshToken in DB must also fail
+    prismaMock.user.findUnique.mockResolvedValueOnce({
+      id: 'u-1',
+      email: 'admin@school.edu',
+      role: 'SCHOOL_ADMIN',
+      schoolId: 'school-1',
+      isActive: true,
+      refreshToken: null,
+    });
+    await expect(service.refreshToken(issuedRefresh)).rejects.toThrow(
+      UnauthorizedException,
+    );
   });
 
   it('blocks weak passwords and password reuse from last 5 passwords in changePassword', async () => {

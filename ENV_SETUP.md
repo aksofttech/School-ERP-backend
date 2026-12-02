@@ -19,9 +19,9 @@ NODE_ENV=development
 
 # JWT Configuration
 JWT_SECRET=your-super-secret-jwt-key-change-this-in-production
-JWT_EXPIRES_IN=15m
+JWT_EXPIRES_IN=1h
 JWT_REFRESH_SECRET=your-super-secret-refresh-key-change-this-in-production
-JWT_REFRESH_EXPIRES_IN=7d
+JWT_REFRESH_EXPIRES_IN=15d
 SALT_ROUNDS=10
 DATA_ENCRYPTION_KEY=your-32-byte-aes256-encryption-secret
 ENFORCE_HTTPS=true

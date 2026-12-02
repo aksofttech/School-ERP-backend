@@ -24,8 +24,10 @@ import {
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RateLimit, RateLimitGuard } from '../common/guards/rate-limit.guard';
 
-const ACCESS_COOKIE_MAX_AGE_MS = 30 * 60 * 1000; // 30 minutes
-const REFRESH_COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+// Access Token Cookie (1 Hour)
+const ACCESS_COOKIE_MAX_AGE_MS = 60 * 60 * 1000;
+// Refresh Token Cookie (15 Days)
+const REFRESH_COOKIE_MAX_AGE_MS = 15 * 24 * 60 * 60 * 1000;
 
 export function resolveAuthCookieOptions(req?: any, maxAge?: number) {
   const forwardedProto = req?.headers?.['x-forwarded-proto'];
@@ -73,8 +75,8 @@ export class AuthController {
   }
 
   /**
-   * Login: Rate-limited (5 attempts / minute), sets short-lived access cookie (30m / 15m JWT)
-   * and 7-day HTTP-Only refresh cookie without exposing raw tokens in response body.
+   * Login: Rate-limited (5 attempts / minute), sets 1-hour HTTP-Only access cookie
+   * and 15-day HTTP-Only refresh cookie without exposing raw tokens in response body.
    */
   @Post('login')
   @HttpCode(HttpStatus.OK)
@@ -112,6 +114,11 @@ export class AuthController {
   async logout(@Request() req, @Res({ passthrough: true }) res: Response) {
     if (req?.user?.userId) {
       await this.authService.logout(req.user.userId);
+    } else {
+      await this.authService.logoutFromTokens(
+        req?.cookies?.['token'],
+        req?.cookies?.['refresh_token'],
+      );
     }
     const clearOpts = resolveAuthCookieOptions(req);
     res.clearCookie('token', clearOpts);
@@ -125,8 +132,7 @@ export class AuthController {
     const token =
       req.cookies?.['refresh_token'] ||
       req.body?.refreshToken ||
-      req.body?.refresh_token ||
-      req.cookies?.['token'];
+      req.body?.refresh_token;
     const tokens = await this.authService.refreshToken(token);
     res.cookie(
       'token',

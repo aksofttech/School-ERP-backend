@@ -5,6 +5,8 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import request from 'supertest';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const cookieParser = require('cookie-parser');
 import { AppController } from '../src/app.controller';
 import { AuthController } from '../src/auth/auth.controller';
 import { AuthService } from '../src/auth/auth.service';
@@ -62,6 +64,7 @@ describe('App & Security Integration Flows (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    app.use(cookieParser());
     app.useGlobalPipes(
       new ValidationPipe({
         whitelist: true,
@@ -178,5 +181,63 @@ describe('App & Security Integration Flows (e2e)', () => {
     const httpCookies: string[] = httpRes.headers['set-cookie'] as any;
     expect(httpCookies.some((c) => /token=/.test(c) && /HttpOnly/i.test(c) && /SameSite=Lax/i.test(c))).toBe(true);
     expect(httpCookies.every((c) => !/SameSite=None/i.test(c))).toBe(true);
+  });
+
+  it('POST /auth/login and POST /auth/refresh set 1h access and 15d refresh cookies', async () => {
+    const hash = await bcrypt.hash('ValidPass@1', 4);
+    let storedRefreshHash: string | null = null;
+    prismaStub.user.update.mockImplementation(async ({ data }: any) => {
+      if (data && 'refreshToken' in data) {
+        storedRefreshHash = data.refreshToken;
+      }
+      return {};
+    });
+    prismaStub.user.findUnique.mockImplementation(async () => ({
+      id: 'user-e2e-refresh',
+      email: 'refresh@school.edu',
+      password: hash,
+      firstName: 'Kavya',
+      lastName: 'Nair',
+      role: 'SCHOOL_ADMIN',
+      schoolId: 'school-1',
+      isActive: true,
+      refreshToken: storedRefreshHash,
+    }));
+
+    const server = app.getHttpServer();
+    const loginRes = await request(server)
+      .post('/auth/login')
+      .send({ email: 'refresh@school.edu', password: 'ValidPass@1' })
+      .expect(200);
+
+    const loginCookies: string[] = loginRes.headers['set-cookie'] as any;
+    const accessCookie = loginCookies.find((c) => /^token=/.test(c));
+    const refreshCookie = loginCookies.find((c) => /^refresh_token=/.test(c));
+    expect(accessCookie).toMatch(/Max-Age=3600/i);
+    expect(refreshCookie).toMatch(/Max-Age=1296000/i);
+    expect(storedRefreshHash).toBeTruthy();
+
+    const refreshRes = await request(server)
+      .post('/auth/refresh')
+      .set('Cookie', [refreshCookie!.split(';')[0]])
+      .expect(200);
+
+    expect(refreshRes.body.message).toBe('Session refreshed successfully');
+    const rotatedCookies: string[] = refreshRes.headers['set-cookie'] as any;
+    const rotatedRefreshCookie = rotatedCookies.find((c) => /^refresh_token=/.test(c));
+    expect(rotatedCookies.some((c) => /^token=/.test(c) && /Max-Age=3600/i.test(c))).toBe(true);
+    expect(rotatedRefreshCookie).toMatch(/Max-Age=1296000/i);
+
+    await request(server)
+      .post('/auth/logout')
+      .set('Cookie', [rotatedRefreshCookie!.split(';')[0]])
+      .expect(200);
+
+    expect(storedRefreshHash).toBeNull();
+
+    await request(server)
+      .post('/auth/refresh')
+      .set('Cookie', [rotatedRefreshCookie!.split(';')[0]])
+      .expect(401);
   });
 });
