@@ -8,11 +8,16 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateClassDto } from './dto/create-class.dto';
 import { UpdateClassDto } from './dto/update-class.dto';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 import { Role } from '@prisma/client';
 
 @Injectable()
 export class ClassesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   /**
    * Create class for a school
@@ -40,6 +45,7 @@ export class ClassesService {
         name,
         schoolId: currentUser.schoolId,
       },
+      select: { id: true },
     });
 
     if (existingClass) {
@@ -54,9 +60,14 @@ export class ClassesService {
         name,
         schoolId: currentUser.schoolId,
       },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        schoolId: true,
+        createdAt: true,
         sections: {
           orderBy: { name: 'asc' },
+          select: { id: true, name: true },
         },
         _count: {
           select: {
@@ -67,18 +78,25 @@ export class ClassesService {
       },
     });
 
+    await Promise.all([
+      this.cache.delByPrefix(`classes:school:${currentUser.schoolId}:`),
+      this.cache.delByPrefix(`dashboard:`),
+    ]);
+
     return newClass;
   }
 
   /**
-   * List all classes for the school with their sections
-   * Only SCHOOL_ADMIN can list classes from their school
+   * List classes for the school with mandatory pagination (max 50 items per page) and Redis cache
    */
-  async findAll(currentUser: {
-    userId: string;
-    role: Role;
-    schoolId?: string;
-  }) {
+  async findAll(
+    currentUser: {
+      userId: string;
+      role: Role;
+      schoolId?: string;
+    },
+    paginationDto?: PaginationDto,
+  ): Promise<PaginatedResult<any>> {
     if (
       currentUser.role !== Role.SCHOOL_ADMIN &&
       currentUser.role !== Role.TEACHER &&
@@ -91,46 +109,78 @@ export class ClassesService {
       throw new ForbiddenException('User must be associated with a school');
     }
 
-    const classes = await this.prisma.class.findMany({
-      where: {
-        schoolId: currentUser.schoolId,
-      },
-      include: {
-        sections: {
-          orderBy: { name: 'asc' },
-          include: {
-            _count: {
-              select: {
-                students: true,
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const cacheKey = `classes:school:${currentUser.schoolId || 'all'}:p${page}:l${limit}`;
+
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const where = currentUser.schoolId ? { schoolId: currentUser.schoolId } : {};
+
+        const [classes, total] = await Promise.all([
+          this.prisma.class.findMany({
+            where,
+            skip,
+            take: limit,
+            orderBy: { name: 'asc' },
+            select: {
+              id: true,
+              name: true,
+              schoolId: true,
+              createdAt: true,
+              sections: {
+                orderBy: { name: 'asc' },
+                select: {
+                  id: true,
+                  name: true,
+                  classId: true,
+                  _count: {
+                    select: {
+                      students: true,
+                    },
+                  },
+                },
+              },
+              _count: {
+                select: {
+                  students: true,
+                  sections: true,
+                  exams: true,
+                },
               },
             },
+          }),
+          this.prisma.class.count({ where }),
+        ]);
+
+        // Helper for natural school grade ordering within the page
+        const getGradeWeight = (name: string): number => {
+          const lower = (name || '').toLowerCase().replace('class', '').trim();
+          if (lower.includes('nursery')) return 1;
+          if (lower.includes('lkg') || lower.includes('l.k.g')) return 2;
+          if (lower.includes('ukg') || lower.includes('u.k.g') || lower.includes('kg')) return 3;
+          if (lower.includes('prep')) return 4;
+          const numMatch = lower.match(/\d+/);
+          if (numMatch) {
+            return 10 + parseInt(numMatch[0], 10);
+          }
+          return 999;
+        };
+
+        const sortedData = classes.sort((a, b) => getGradeWeight(a.name) - getGradeWeight(b.name));
+
+        return {
+          data: sortedData,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
           },
-        },
-        _count: {
-          select: {
-            students: true,
-            sections: true,
-            exams: true,
-          },
-        },
+        };
       },
-    });
-
-    // Helper for natural school grade ordering
-    const getGradeWeight = (name: string): number => {
-      const lower = (name || '').toLowerCase().replace('class', '').trim();
-      if (lower.includes('nursery')) return 1;
-      if (lower.includes('lkg') || lower.includes('l.k.g')) return 2;
-      if (lower.includes('ukg') || lower.includes('u.k.g') || lower.includes('kg')) return 3;
-      if (lower.includes('prep')) return 4;
-      const numMatch = lower.match(/\d+/);
-      if (numMatch) {
-        return 10 + parseInt(numMatch[0], 10);
-      }
-      return 999;
-    };
-
-    return classes.sort((a, b) => getGradeWeight(a.name) - getGradeWeight(b.name));
+      CACHE_TTL.LIST_SECONDS,
+    );
   }
 
   /**
@@ -152,10 +202,16 @@ export class ClassesService {
 
     const classEntity = await this.prisma.class.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        schoolId: true,
+        createdAt: true,
         sections: {
           orderBy: { name: 'asc' },
-          include: {
+          select: {
+            id: true,
+            name: true,
             _count: {
               select: {
                 students: true,
@@ -164,7 +220,9 @@ export class ClassesService {
           },
         },
         students: {
-          include: {
+          select: {
+            id: true,
+            rollNumber: true,
             user: {
               select: {
                 firstName: true,
@@ -174,6 +232,7 @@ export class ClassesService {
             },
           },
           orderBy: { rollNumber: 'asc' },
+          take: 50,
         },
         _count: {
           select: {
@@ -252,9 +311,13 @@ export class ClassesService {
     const updatedClass = await this.prisma.class.update({
       where: { id },
       data: updateClassDto,
-      include: {
+      select: {
+        id: true,
+        name: true,
+        schoolId: true,
         sections: {
           orderBy: { name: 'asc' },
+          select: { id: true, name: true },
         },
         _count: {
           select: {
@@ -264,6 +327,12 @@ export class ClassesService {
         },
       },
     });
+
+    await Promise.all([
+      this.cache.delByPrefix(`classes:school:${currentUser.schoolId}:`),
+      this.cache.delByPrefix(`sections:class:${id}:`),
+      this.cache.delByPrefix(`dashboard:`),
+    ]);
 
     return updatedClass;
   }
@@ -327,6 +396,12 @@ export class ClassesService {
     await this.prisma.class.delete({
       where: { id },
     });
+
+    await Promise.all([
+      this.cache.delByPrefix(`classes:school:${currentUser.schoolId}:`),
+      this.cache.delByPrefix(`sections:class:${id}:`),
+      this.cache.delByPrefix(`dashboard:`),
+    ]);
 
     return {
       message: `Class "${classEntity.name}" has been deleted successfully`,

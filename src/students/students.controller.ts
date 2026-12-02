@@ -14,6 +14,7 @@ import { CreateStudentDto } from './dto/create-student.dto';
 import { UpdateStudentDto } from './dto/update-student.dto';
 import { ListStudentsDto } from './dto/list-students.dto';
 import { PromoteStudentsDto } from './dto/promote-student.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -59,12 +60,20 @@ export class StudentsController {
 
   @Get('class/:classId')
   @Roles(Role.SCHOOL_ADMIN, Role.TEACHER)
-  findByClass(@Param('classId') classId: string, @CurrentUser() user: any) {
-    return this.studentsService.findByClass(classId, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  findByClass(
+    @Param('classId') classId: string,
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.studentsService.findByClass(
+      classId,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get(':id')
@@ -79,12 +88,20 @@ export class StudentsController {
 
   @Get(':id/documents')
   @Roles(Role.SCHOOL_ADMIN, Role.TEACHER, Role.STUDENT)
-  getDocuments(@Param('id') id: string, @CurrentUser() user: any) {
-    return this.studentsService.getDocuments(id, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  getDocuments(
+    @Param('id') id: string,
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.studentsService.getDocuments(
+      id,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Patch(':id')

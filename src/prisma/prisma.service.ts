@@ -2,39 +2,88 @@ import {
   Injectable,
   OnModuleInit,
   OnModuleDestroy,
-  Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaClient } from '@prisma/client';
+import { AppLogger } from '../common/logger';
+
+export const DEFAULT_SLOW_QUERY_THRESHOLD_MS = 1000;
 
 @Injectable()
 export class PrismaService
   extends PrismaClient
   implements OnModuleInit, OnModuleDestroy
 {
-  private readonly logger = new Logger(PrismaService.name);
+  private readonly logger = new AppLogger(PrismaService.name);
+  private readonly slowQueryThresholdMs: number;
+  private readonly hasReadReplicaUrl: boolean;
 
   constructor(private configService: ConfigService) {
     const isLoggingEnabled =
       configService.get<string>('PRISMA_LOGGING') === 'true';
+    const slowThreshold =
+      Number(configService.get('SLOW_QUERY_THRESHOLD_MS')) ||
+      DEFAULT_SLOW_QUERY_THRESHOLD_MS;
 
     super({
-      log: isLoggingEnabled
-        ? [
-            { emit: 'event', level: 'query' },
-            { emit: 'stdout', level: 'info' },
-            { emit: 'stdout', level: 'warn' },
-            { emit: 'stdout', level: 'error' },
-          ]
-        : ['error', 'warn'],
+      log: [
+        { emit: 'event', level: 'query' },
+        { emit: 'stdout', level: 'warn' },
+        { emit: 'stdout', level: 'error' },
+        ...(isLoggingEnabled ? [{ emit: 'stdout' as const, level: 'info' as const }] : []),
+      ],
     });
 
-    if (isLoggingEnabled) {
-      (this as any).$on('query', (e: any) => {
-        this.logger.debug(`Query: ${e.query}`);
-        this.logger.debug(`Params: ${e.params}`);
-        this.logger.debug(`Duration: ${e.duration}ms`);
+    this.slowQueryThresholdMs = slowThreshold;
+    this.hasReadReplicaUrl = Boolean(configService.get<string>('DATABASE_READ_URL'));
+
+    (this as any).$on('query', (e: any) => {
+      this.handleQueryEvent(e, isLoggingEnabled);
+    });
+  }
+
+  /**
+   * Tracks slow database queries (> 1000ms by default) and optional verbose debug query logs.
+   */
+  handleQueryEvent(
+    e: { query?: string; duration?: number; target?: string },
+    verboseLogging = false,
+  ): boolean {
+    const durationMs = Number(e?.duration ?? 0);
+    if (durationMs >= this.slowQueryThresholdMs) {
+      this.logger.warn('Slow database query detected', {
+        slowQuery: true,
+        durationMs,
+        thresholdMs: this.slowQueryThresholdMs,
+        query: String(e?.query || '').slice(0, 400),
       });
+      return true;
+    }
+
+    if (verboseLogging) {
+      this.logger.debug('Database query executed', {
+        durationMs,
+        query: String(e?.query || '').slice(0, 200),
+      });
+    }
+    return false;
+  }
+
+  async ping(): Promise<{ connected: boolean; latencyMs: number; readReplicaConfigured: boolean }> {
+    const start = Date.now();
+    try {
+      await this.$queryRaw`SELECT 1`;
+      return {
+        connected: true,
+        latencyMs: Date.now() - start,
+        readReplicaConfigured: this.hasReadReplicaUrl,
+      };
+    } catch {
+      return {
+        connected: false,
+        latencyMs: Date.now() - start,
+        readReplicaConfigured: this.hasReadReplicaUrl,
+      };
     }
   }
 

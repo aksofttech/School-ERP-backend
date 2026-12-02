@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ViewResultsDto } from './dto/view-results.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 
 @Injectable()
@@ -148,11 +148,15 @@ export class ResultsService {
   async getStudentResults(
     studentId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     // Verify student exists
     const student = await this.prisma.student.findUnique({
       where: { id: studentId },
-      include: {
+      select: {
+        id: true,
+        rollNumber: true,
+        schoolId: true,
         user: {
           select: {
             id: true,
@@ -160,7 +164,9 @@ export class ResultsService {
             lastName: true,
           },
         },
-        class: true,
+        class: {
+          select: { id: true, name: true },
+        },
       },
     });
 
@@ -174,6 +180,7 @@ export class ResultsService {
         where: {
           userId: currentUser.userId,
         },
+        select: { id: true },
       });
 
       if (!currentStudent || currentStudent.id !== studentId) {
@@ -186,8 +193,8 @@ export class ResultsService {
         where: {
           userId: currentUser.userId,
         },
-        include: {
-          students: true,
+        select: {
+          students: { select: { id: true } },
         },
       });
 
@@ -217,54 +224,71 @@ export class ResultsService {
       throw new ForbiddenException('Access denied');
     }
 
-    // Get all exam results for the student
-    const results = await this.prisma.examResult.findMany({
-      where: { studentId },
-      include: {
-        exam: {
-          select: {
-            id: true,
-            name: true,
-            type: true,
-            date: true,
-            class: {
-              select: {
-                id: true,
-                name: true,
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const where = { studentId };
+
+    // Get paginated exam results with totalMarks directly selected (eliminates N+1 query)
+    const [results, total, aggregateStats] = await Promise.all([
+      this.prisma.examResult.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          marks: true,
+          examId: true,
+          studentId: true,
+          exam: {
+            select: {
+              id: true,
+              name: true,
+              type: true,
+              date: true,
+              totalMarks: true,
+              passingMarks: true,
+              class: {
+                select: {
+                  id: true,
+                  name: true,
+                },
               },
             },
           },
         },
-      },
-      orderBy: {
-        exam: {
-          date: 'desc',
+        orderBy: {
+          exam: {
+            date: 'desc',
+          },
         },
-      },
+      }),
+      this.prisma.examResult.count({ where }),
+      this.prisma.examResult.aggregate({
+        where,
+        _avg: { marks: true },
+      }),
+    ]);
+
+    const resultsWithGrades = results.map((result) => {
+      const totalMarks = result.exam?.totalMarks || 100;
+      const percentage = (result.marks / totalMarks) * 100;
+      const grade = this.calculateGrade(percentage);
+
+      return {
+        ...result,
+        percentage: percentage.toFixed(2),
+        grade,
+      };
     });
 
-    // Calculate grades for each result
-    const resultsWithGrades = await Promise.all(
-      results.map(async (result) => {
-        const examDetail = await this.prisma.exam.findUnique({
-          where: { id: result.examId },
-        });
-        const totalMarks = (examDetail as any)?.totalMarks || 100;
-        const percentage = (result.marks / totalMarks) * 100;
-        const grade = this.calculateGrade(percentage);
+    const meta = {
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+    };
 
-        return {
-          ...result,
-          percentage: percentage.toFixed(2),
-          grade,
-        };
-      }),
-    );
-
-    // Calculate overall statistics
-    if (resultsWithGrades.length > 0) {
-      const totalMarks = resultsWithGrades.reduce((sum, r) => sum + r.marks, 0);
-      const averageMarks = totalMarks / resultsWithGrades.length;
+    if (total > 0) {
+      const averageMarks = aggregateStats._avg.marks || 0;
       const overallGrade = this.calculateGrade(averageMarks);
 
       return {
@@ -276,10 +300,11 @@ export class ResultsService {
         },
         results: resultsWithGrades,
         statistics: {
-          totalExams: resultsWithGrades.length,
+          totalExams: total,
           averageMarks: averageMarks.toFixed(2),
           overallGrade,
         },
+        meta,
       };
     }
 
@@ -296,36 +321,34 @@ export class ResultsService {
         averageMarks: '0.00',
         overallGrade: 'N/A',
       },
+      meta,
     };
   }
 
   /**
-   * Get exam results
-   * - TEACHER can view results for exams in their school
-   * - STUDENT/PARENT can view results (read-only)
+   * Get exam results (paginated max 50 items per page, no SELECT *)
    */
   async getExamResults(
     examId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
-    // Verify exam exists
+    // Verify exam exists without eagerly pulling all ExamResult rows
     const exam = await this.prisma.exam.findUnique({
       where: { id: examId },
-      include: {
-        class: true,
-        results: {
-          include: {
-            student: {
-              include: {
-                user: {
-                  select: {
-                    id: true,
-                    firstName: true,
-                    lastName: true,
-                  },
-                },
-              },
-            },
+      select: {
+        id: true,
+        name: true,
+        type: true,
+        date: true,
+        totalMarks: true,
+        passingMarks: true,
+        classId: true,
+        class: {
+          select: {
+            id: true,
+            name: true,
+            schoolId: true,
           },
         },
       },
@@ -359,6 +382,7 @@ export class ResultsService {
         where: {
           userId: currentUser.userId,
         },
+        select: { classId: true },
       });
 
       if (!student || student.classId !== exam.classId) {
@@ -371,8 +395,8 @@ export class ResultsService {
         where: {
           userId: currentUser.userId,
         },
-        include: {
-          students: true,
+        select: {
+          students: { select: { classId: true } },
         },
       });
 
@@ -392,9 +416,47 @@ export class ResultsService {
       );
     }
 
-    // Calculate grades for all results
-    const resultsWithGrades = exam.results.map((result) => {
-      const percentage = (result.marks / (exam as any).totalMarks) * 100;
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const where = { examId };
+
+    const [resultsPage, totalCount, aggregates] = await Promise.all([
+      this.prisma.examResult.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          marks: true,
+          examId: true,
+          studentId: true,
+          student: {
+            select: {
+              id: true,
+              rollNumber: true,
+              user: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                },
+              },
+            },
+          },
+        },
+        orderBy: { marks: 'desc' },
+      }),
+      this.prisma.examResult.count({ where }),
+      this.prisma.examResult.aggregate({
+        where,
+        _avg: { marks: true },
+        _max: { marks: true },
+        _min: { marks: true },
+      }),
+    ]);
+
+    const totalMarksForExam = exam.totalMarks || 100;
+    const resultsWithGrades = resultsPage.map((result) => {
+      const percentage = (result.marks / totalMarksForExam) * 100;
       const grade = this.calculateGrade(percentage);
 
       return {
@@ -404,12 +466,17 @@ export class ResultsService {
       };
     });
 
-    // Calculate statistics
-    if (resultsWithGrades.length > 0) {
-      const totalMarks = resultsWithGrades.reduce((sum, r) => sum + r.marks, 0);
-      const averageMarks = totalMarks / resultsWithGrades.length;
-      const highestMarks = Math.max(...resultsWithGrades.map((r) => r.marks));
-      const lowestMarks = Math.min(...resultsWithGrades.map((r) => r.marks));
+    const meta = {
+      page,
+      limit,
+      total: totalCount,
+      totalPages: Math.ceil(totalCount / limit),
+    };
+
+    if (totalCount > 0) {
+      const averageMarks = aggregates._avg.marks || 0;
+      const highestMarks = aggregates._max.marks || 0;
+      const lowestMarks = aggregates._min.marks || 0;
 
       const gradeDistribution = resultsWithGrades.reduce(
         (acc, r) => {
@@ -432,12 +499,13 @@ export class ResultsService {
         },
         results: resultsWithGrades,
         statistics: {
-          totalStudents: resultsWithGrades.length,
+          totalStudents: totalCount,
           averageMarks: averageMarks.toFixed(2),
           highestMarks: highestMarks.toFixed(2),
           lowestMarks: lowestMarks.toFixed(2),
           gradeDistribution,
         },
+        meta,
       };
     }
 
@@ -460,6 +528,7 @@ export class ResultsService {
         lowestMarks: '0.00',
         gradeDistribution: {},
       },
+      meta,
     };
   }
 
@@ -473,12 +542,13 @@ export class ResultsService {
     viewResultsDto: ViewResultsDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 10, examId } = viewResultsDto;
-    const skip = (page - 1) * limit;
+    const { examId } = viewResultsDto;
+    const { page, limit, skip } = normalizePagination(viewResultsDto, 10);
 
     // Verify class exists
     const classEntity = await this.prisma.class.findUnique({
       where: { id: classId },
+      select: { id: true, schoolId: true },
     });
 
     if (!classEntity) {
@@ -557,17 +627,24 @@ export class ResultsService {
         where,
         skip,
         take: limit,
-        include: {
+        select: {
+          id: true,
+          marks: true,
+          examId: true,
+          studentId: true,
           exam: {
             select: {
               id: true,
               name: true,
               type: true,
               date: true,
+              totalMarks: true,
             },
           },
           student: {
-            include: {
+            select: {
+              id: true,
+              rollNumber: true,
               user: {
                 select: {
                   id: true,

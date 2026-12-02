@@ -9,6 +9,7 @@ import {
   MinLength,
 } from 'class-validator';
 import { Gender } from '../../common/enums';
+import { IsStrongPasswordPolicy } from '../../common/utils/password-policy';
 
 export class CreateStudentDto {
   // User fields
@@ -19,6 +20,7 @@ export class CreateStudentDto {
   @IsString()
   @IsNotEmpty()
   @MinLength(8, { message: 'Password must be at least 8 characters long' })
+  @IsStrongPasswordPolicy()
   password: string;
 
   @IsString()
@@ -45,6 +47,10 @@ export class CreateStudentDto {
   @IsDateString()
   @IsNotEmpty()
   dob: string;
+
+  @IsDateString()
+  @IsOptional()
+  admissionDate?: string;
 
   // Class and Section
   @IsUUID()

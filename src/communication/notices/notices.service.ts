@@ -9,7 +9,10 @@ import { NotificationsService } from '../../notifications/notifications.service'
 import { CreateNoticeDto } from './dto/create-notice.dto';
 import { UpdateNoticeDto } from './dto/update-notice.dto';
 import { ListNoticesDto } from './dto/list-notices.dto';
-import { PaginatedResult } from '../../common/utils/pagination.dto';
+import {
+  PaginatedResult,
+  normalizePagination,
+} from '../../common/utils/pagination.dto';
 import { Role, NoticeAudience, NoticeStatus } from '@prisma/client';
 
 @Injectable()
@@ -127,18 +130,17 @@ export class NoticesService {
       select: { id: true },
     });
 
-    // Create notifications in bulk (non-blocking for better perf)
-    const notificationPromises = usersToNotify.map((user) =>
-      this.notificationsService.create({
+    if (usersToNotify.length === 0) return;
+
+    await this.prisma.notification.createMany({
+      data: usersToNotify.map((user) => ({
         userId: user.id,
         title: `New Announcement: ${title}`,
         message: `A new announcement has been posted for ${audience.toLowerCase()}.`,
         type: 'ANNOUNCEMENT',
-        schoolId: schoolId,
-      }),
-    );
-
-    await Promise.allSettled(notificationPromises);
+        schoolId,
+      })),
+    });
   }
 
   /**
@@ -148,11 +150,12 @@ export class NoticesService {
     listNoticesDto: ListNoticesDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 10, audience } = listNoticesDto;
-    const skip = (page - 1) * limit;
+    const { audience } = listNoticesDto;
+    const { page, limit, skip } = normalizePagination(listNoticesDto, 10);
 
     const schoolId =
-      currentUser.schoolId || (await this.prisma.school.findFirst())?.id;
+      currentUser.schoolId ||
+      (await this.prisma.school.findFirst({ select: { id: true } }))?.id;
 
     const where: any = {
       schoolId,
@@ -185,7 +188,17 @@ export class NoticesService {
         skip,
         take: limit,
         orderBy: { createdAt: 'desc' },
-        include: {
+        select: {
+          id: true,
+          title: true,
+          content: true,
+          audience: true,
+          status: true,
+          publishDate: true,
+          attachments: true,
+          schoolId: true,
+          createdAt: true,
+          updatedAt: true,
           school: { select: { name: true } },
         },
       }),

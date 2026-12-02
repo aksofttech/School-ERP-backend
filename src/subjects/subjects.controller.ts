@@ -13,6 +13,7 @@ import { SubjectsService } from './subjects.service';
 import { CreateSubjectDto } from './dto/create-subject.dto';
 import { UpdateSubjectDto } from './dto/update-subject.dto';
 import { ListSubjectsDto } from './dto/list-subjects.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -45,12 +46,20 @@ export class SubjectsController {
 
   @Get('class/:classId')
   @Roles(Role.SCHOOL_ADMIN, Role.TEACHER)
-  findByClass(@Param('classId') classId: string, @CurrentUser() user: any) {
-    return this.subjectsService.findByClass(classId, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  findByClass(
+    @Param('classId') classId: string,
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.subjectsService.findByClass(
+      classId,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get(':id')

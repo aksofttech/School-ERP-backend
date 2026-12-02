@@ -8,12 +8,16 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateFeeDto } from './dto/create-fee.dto';
 import { UpdateFeeDto } from './dto/update-fee.dto';
 import { ListFeesDto } from './dto/list-fees.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 import { Role, FeeStatus } from '@prisma/client';
 
 @Injectable()
 export class FeesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   /**
    * Determine fee status based on due date and current status
@@ -119,6 +123,8 @@ export class FeesService {
       },
     });
 
+    await this.cache.del(`fees:dashboard:${currentUser.schoolId}`);
+
     return fee;
   }
 
@@ -131,8 +137,8 @@ export class FeesService {
     listFeesDto: ListFeesDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 10, studentId, status } = listFeesDto;
-    const skip = (page - 1) * limit;
+    const { studentId, status } = listFeesDto;
+    const { page, limit, skip } = normalizePagination(listFeesDto, 10);
 
     const where: any = {};
 
@@ -141,7 +147,8 @@ export class FeesService {
       currentUser.role === Role.SUPER_ADMIN
     ) {
       const schoolId =
-        currentUser.schoolId || (await this.prisma.school.findFirst())?.id;
+        currentUser.schoolId ||
+        (await this.prisma.school.findFirst({ select: { id: true } }))?.id;
       if (!schoolId) {
         throw new ForbiddenException(
           'School admin must be associated with a school',
@@ -346,6 +353,7 @@ export class FeesService {
   async getStudentFeeHistory(
     studentId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     // Verify student exists
     const student = await this.prisma.student.findUnique({
@@ -404,13 +412,35 @@ export class FeesService {
       );
     }
 
-    // Get all fees for the student
-    const fees = await this.prisma.fee.findMany({
-      where: { studentId },
-      orderBy: { dueDate: 'desc' },
-    });
+    // Get paginated fees for the student + aggregate counts
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const where = { studentId };
 
-    // Update status for overdue fees
+    const [fees, totalCount, statusGroups] = await Promise.all([
+      this.prisma.fee.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          amount: true,
+          status: true,
+          dueDate: true,
+          studentId: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+        orderBy: { dueDate: 'desc' },
+      }),
+      this.prisma.fee.count({ where }),
+      this.prisma.fee.groupBy({
+        by: ['status'],
+        where,
+        _sum: { amount: true },
+        _count: { _all: true },
+      }),
+    ]);
+
     const feesWithStatus = fees.map((fee) => {
       const calculatedStatus = this.calculateFeeStatus(fee.dueDate, fee.status);
       return {
@@ -419,28 +449,27 @@ export class FeesService {
       };
     });
 
-    // Calculate statistics
-    const totalFees = feesWithStatus.length;
-    const paidFees = feesWithStatus.filter(
-      (f) => f.status === FeeStatus.PAID,
-    ).length;
-    const pendingFees = feesWithStatus.filter(
-      (f) => f.status === FeeStatus.PENDING,
-    ).length;
-    const overdueFees = feesWithStatus.filter(
-      (f) => f.status === FeeStatus.OVERDUE,
-    ).length;
+    let paidFees = 0;
+    let pendingFees = 0;
+    let overdueFees = 0;
+    let paidAmount = 0;
+    let pendingAmount = 0;
+    let overdueAmount = 0;
 
-    const totalAmount = feesWithStatus.reduce((sum, f) => sum + f.amount, 0);
-    const paidAmount = feesWithStatus
-      .filter((f) => f.status === FeeStatus.PAID)
-      .reduce((sum, f) => sum + f.amount, 0);
-    const pendingAmount = feesWithStatus
-      .filter((f) => f.status === FeeStatus.PENDING)
-      .reduce((sum, f) => sum + f.amount, 0);
-    const overdueAmount = feesWithStatus
-      .filter((f) => f.status === FeeStatus.OVERDUE)
-      .reduce((sum, f) => sum + f.amount, 0);
+    for (const grp of statusGroups) {
+      const amt = grp._sum.amount || 0;
+      if (grp.status === FeeStatus.PAID) {
+        paidFees = grp._count._all;
+        paidAmount = amt;
+      } else if (grp.status === FeeStatus.PENDING) {
+        pendingFees = grp._count._all;
+        pendingAmount = amt;
+      } else if (grp.status === FeeStatus.OVERDUE) {
+        overdueFees = grp._count._all;
+        overdueAmount = amt;
+      }
+    }
+    const totalAmount = paidAmount + pendingAmount + overdueAmount;
 
     return {
       student: {
@@ -450,8 +479,15 @@ export class FeesService {
         class: student.class.name,
       },
       fees: feesWithStatus,
+      data: feesWithStatus,
+      meta: {
+        page,
+        limit,
+        total: totalCount,
+        totalPages: Math.ceil(totalCount / limit),
+      },
       statistics: {
-        totalFees,
+        totalFees: totalCount,
         paidFees,
         pendingFees,
         overdueFees,
@@ -560,6 +596,8 @@ export class FeesService {
       },
     });
 
+    await this.cache.del(`fees:dashboard:${currentUser.schoolId}`);
+
     return updatedFee;
   }
 
@@ -634,6 +672,8 @@ export class FeesService {
       },
     });
 
+    await this.cache.del(`fees:dashboard:${schoolId}`);
+
     return updatedFee;
   }
 
@@ -676,6 +716,8 @@ export class FeesService {
       where: { id },
     });
 
+    await this.cache.del(`fees:dashboard:${currentUser.schoolId}`);
+
     return {
       message: 'Fee deleted successfully',
     };
@@ -690,115 +732,139 @@ export class FeesService {
     schoolId?: string;
   }) {
     const schoolId =
-      currentUser.schoolId || (await this.prisma.school.findFirst())?.id;
+      currentUser.schoolId ||
+      (await this.prisma.school.findFirst({ select: { id: true } }))?.id;
     if (!schoolId) {
       throw new ForbiddenException('User must be associated with a school');
     }
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
+    return this.cache.getOrSet(
+      `fees:dashboard:${schoolId}`,
+      async () => {
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        const tomorrow = new Date(today);
+        tomorrow.setDate(tomorrow.getDate() + 1);
 
-    // 1. Total Fees Collected (All time for this school)
-    const totalCollected = await this.prisma.fee.aggregate({
-      where: {
-        student: { schoolId },
-        status: FeeStatus.PAID,
-      },
-      _sum: { amount: true },
-    });
+        const sixMonthsStart = new Date();
+        sixMonthsStart.setMonth(sixMonthsStart.getMonth() - 5);
+        sixMonthsStart.setDate(1);
+        sixMonthsStart.setHours(0, 0, 0, 0);
 
-    // 2. Outstanding Balance (Pending + Overdue)
-    const outstandingBalance = await this.prisma.fee.aggregate({
-      where: {
-        student: { schoolId },
-        status: { in: [FeeStatus.PENDING, FeeStatus.OVERDUE] },
-      },
-      _sum: { amount: true },
-    });
-
-    // 3. Today's Collection
-    const todayCollection = await this.prisma.fee.aggregate({
-      where: {
-        student: { schoolId },
-        status: FeeStatus.PAID,
-        updatedAt: { gte: today, lt: tomorrow },
-      },
-      _sum: { amount: true },
-    });
-
-    // 4. Overdue Count
-    const overdueCount = await this.prisma.fee.count({
-      where: {
-        student: { schoolId },
-        status: FeeStatus.OVERDUE,
-      },
-    });
-
-    // 5. Recent Transactions
-    const recentTransactions = await this.prisma.fee.findMany({
-      where: {
-        student: { schoolId },
-      },
-      orderBy: { updatedAt: 'desc' },
-      take: 15,
-      include: {
-        student: {
-          include: {
-            user: {
-              select: { firstName: true, lastName: true },
+        const [
+          totalCollected,
+          outstandingBalance,
+          todayCollection,
+          overdueCount,
+          recentTransactions,
+          paidLastSixMonths,
+        ] = await Promise.all([
+          this.prisma.fee.aggregate({
+            where: {
+              student: { schoolId },
+              status: FeeStatus.PAID,
             },
-            class: {
-              select: { name: true },
+            _sum: { amount: true },
+          }),
+          this.prisma.fee.aggregate({
+            where: {
+              student: { schoolId },
+              status: { in: [FeeStatus.PENDING, FeeStatus.OVERDUE] },
             },
+            _sum: { amount: true },
+          }),
+          this.prisma.fee.aggregate({
+            where: {
+              student: { schoolId },
+              status: FeeStatus.PAID,
+              updatedAt: { gte: today, lt: tomorrow },
+            },
+            _sum: { amount: true },
+          }),
+          this.prisma.fee.count({
+            where: {
+              student: { schoolId },
+              status: FeeStatus.OVERDUE,
+            },
+          }),
+          this.prisma.fee.findMany({
+            where: {
+              student: { schoolId },
+            },
+            orderBy: { updatedAt: 'desc' },
+            take: 15,
+            select: {
+              id: true,
+              amount: true,
+              status: true,
+              dueDate: true,
+              updatedAt: true,
+              student: {
+                select: {
+                  id: true,
+                  rollNumber: true,
+                  user: {
+                    select: { firstName: true, lastName: true },
+                  },
+                  class: {
+                    select: { name: true },
+                  },
+                },
+              },
+            },
+          }),
+          this.prisma.fee.findMany({
+            where: {
+              student: { schoolId },
+              status: FeeStatus.PAID,
+              updatedAt: { gte: sixMonthsStart },
+            },
+            select: {
+              amount: true,
+              updatedAt: true,
+            },
+          }),
+        ]);
+
+        // Aggregate 6 months in memory instead of 6 sequential aggregate DB calls
+        const monthlyTotals = new Map<string, number>();
+        for (const fee of paidLastSixMonths) {
+          const key = `${fee.updatedAt.getFullYear()}-${fee.updatedAt.getMonth()}`;
+          monthlyTotals.set(key, (monthlyTotals.get(key) || 0) + fee.amount);
+        }
+
+        const monthlyOverview = [];
+        for (let i = 5; i >= 0; i--) {
+          const d = new Date();
+          d.setMonth(d.getMonth() - i);
+          d.setDate(1);
+          d.setHours(0, 0, 0, 0);
+          const key = `${d.getFullYear()}-${d.getMonth()}`;
+          monthlyOverview.push({
+            month: d.toLocaleString('default', { month: 'short' }),
+            amount: monthlyTotals.get(key) || 0,
+          });
+        }
+
+        return {
+          statistics: {
+            totalCollected: totalCollected._sum.amount || 0,
+            outstandingBalance: outstandingBalance._sum.amount || 0,
+            todayCollection: todayCollection._sum.amount || 0,
+            overdueCount,
           },
-        },
+          recentTransactions: (recentTransactions as any[]).map((t) => ({
+            id: t.id,
+            studentName: `${t.student.user.firstName} ${t.student.user.lastName}`,
+            class: t.student.class?.name || 'N/A',
+            amount: t.amount,
+            status: t.status,
+            date: t.updatedAt || t.createdAt,
+          })),
+          monthlyOverview,
+        };
       },
-    });
-
-    // 6. Monthly Overview (Simple last 6 months)
-    const monthlyOverview = [];
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date();
-      d.setMonth(d.getMonth() - i);
-      d.setDate(1);
-      d.setHours(0, 0, 0, 0);
-
-      const nextMonth = new Date(d);
-      nextMonth.setMonth(nextMonth.getMonth() + 1);
-
-      const monthSum = await this.prisma.fee.aggregate({
-        where: {
-          student: { schoolId },
-          status: FeeStatus.PAID,
-          updatedAt: { gte: d, lt: nextMonth },
-        },
-        _sum: { amount: true },
-      });
-
-      monthlyOverview.push({
-        month: d.toLocaleString('default', { month: 'short' }),
-        amount: monthSum._sum.amount || 0,
-      });
-    }
-
-    return {
-      statistics: {
-        totalCollected: totalCollected._sum.amount || 0,
-        outstandingBalance: outstandingBalance._sum.amount || 0,
-        todayCollection: todayCollection._sum.amount || 0,
-        overdueCount,
-      },
-      recentTransactions: (recentTransactions as any[]).map((t) => ({
-        id: t.id,
-        studentName: `${t.student.user.firstName} ${t.student.user.lastName}`,
-        class: t.student.class?.name || 'N/A',
-        amount: t.amount,
-        status: t.status,
-        date: t.updatedAt || t.createdAt,
-      })),
-      monthlyOverview,
-    };
+      CACHE_TTL.DASHBOARD_SECONDS,
+    );
   }
 }

@@ -1,39 +1,81 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../../common/utils/pagination.dto';
+
+const LICENSE_SELECT = {
+  id: true,
+  name: true,
+  key: true,
+  plan: true,
+  seats: true,
+  totalSeats: true,
+  status: true,
+  expiry: true,
+  autoRenew: true,
+  icon: true,
+  color: true,
+  cost: true,
+  vendor: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
 
 @Injectable()
 export class LicensesService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll(search?: string, plan?: string) {
-    let query = `SELECT * FROM "licenses" WHERE 1=1`;
-    const params: any[] = [];
+  async findAll(
+    search?: string,
+    plan?: string,
+    paginationDto?: PaginationDto,
+  ): Promise<PaginatedResult<any>> {
+    const { page, limit, skip } = normalizePagination(paginationDto, 20);
+    const where: any = {};
 
-    if (search) {
-      params.push(`%${search.toLowerCase()}%`);
-      query += ` AND (LOWER("name") LIKE $${params.length} OR LOWER("key") LIKE $${params.length} OR LOWER("plan") LIKE $${params.length})`;
+    if (search && search.trim()) {
+      const q = search.trim();
+      where.OR = [
+        { name: { contains: q, mode: 'insensitive' } },
+        { key: { contains: q, mode: 'insensitive' } },
+        { plan: { contains: q, mode: 'insensitive' } },
+      ];
     }
 
     if (plan && plan !== 'All Assets') {
-      params.push(`%${plan.toLowerCase()}%`);
-      query += ` AND LOWER("plan") LIKE $${params.length}`;
+      where.plan = { contains: plan, mode: 'insensitive' };
     }
 
-    query += ` ORDER BY "createdAt" DESC`;
+    const [data, total] = await Promise.all([
+      this.prisma.license.findMany({
+        where,
+        skip,
+        take: limit,
+        select: LICENSE_SELECT,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.license.count({ where }),
+    ]);
 
-    const licenses = await this.prisma.$queryRawUnsafe(query, ...params);
-    return licenses;
+    return {
+      data,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 
   async findOne(id: string) {
-    const list: any[] = await this.prisma.$queryRawUnsafe(
-      `SELECT * FROM "licenses" WHERE "id" = $1 LIMIT 1`,
-      id,
-    );
-    if (!list || list.length === 0) {
+    const license = await this.prisma.license.findUnique({
+      where: { id },
+      select: LICENSE_SELECT,
+    });
+    if (!license) {
       throw new NotFoundException(`License with ID ${id} not found`);
     }
-    return list[0];
+    return license;
   }
 
   async create(data: {
@@ -61,26 +103,24 @@ export class LicensesService {
         : `₹${data.cost}`
       : '₹3,000';
 
-    await this.prisma.$executeRawUnsafe(
-      `INSERT INTO "licenses" (
-        "id", "name", "key", "plan", "seats", "totalSeats", "status", "expiry", "autoRenew", "icon", "color", "cost", "vendor"
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-      id,
-      data.name,
-      generatedKey,
-      data.plan || 'Enterprise',
-      Number(data.seats) || 0,
-      Number(data.totalSeats) || 100,
-      data.status || 'Active',
-      data.expiry || 'Dec 31, 2027',
-      data.autoRenew !== undefined ? Boolean(data.autoRenew) : true,
-      data.icon || initials,
-      data.color || 'indigo',
-      cost,
-      data.vendor || 'Third-Party Vendor',
-    );
-
-    return this.findOne(id);
+    return this.prisma.license.create({
+      data: {
+        id,
+        name: data.name,
+        key: generatedKey,
+        plan: data.plan || 'Enterprise',
+        seats: Number(data.seats) || 0,
+        totalSeats: Number(data.totalSeats) || 100,
+        status: data.status || 'Active',
+        expiry: data.expiry || 'Dec 31, 2027',
+        autoRenew: data.autoRenew !== undefined ? Boolean(data.autoRenew) : true,
+        icon: data.icon || initials,
+        color: data.color || 'indigo',
+        cost,
+        vendor: data.vendor || 'Third-Party Vendor',
+      },
+      select: LICENSE_SELECT,
+    });
   }
 
   async update(
@@ -119,32 +159,21 @@ export class LicensesService {
     const updatedVendor =
       data.vendor !== undefined ? data.vendor : existing.vendor;
 
-    await this.prisma.$executeRawUnsafe(
-      `UPDATE "licenses" SET
-        "name" = $1,
-        "plan" = $2,
-        "seats" = $3,
-        "totalSeats" = $4,
-        "status" = $5,
-        "expiry" = $6,
-        "autoRenew" = $7,
-        "cost" = $8,
-        "vendor" = $9,
-        "updatedAt" = NOW()
-      WHERE "id" = $10`,
-      updatedName,
-      updatedPlan,
-      updatedSeats,
-      updatedTotalSeats,
-      updatedStatus,
-      updatedExpiry,
-      updatedAutoRenew,
-      updatedCost,
-      updatedVendor,
-      id,
-    );
-
-    return this.findOne(id);
+    return this.prisma.license.update({
+      where: { id },
+      data: {
+        name: updatedName,
+        plan: updatedPlan,
+        seats: updatedSeats,
+        totalSeats: updatedTotalSeats,
+        status: updatedStatus,
+        expiry: updatedExpiry,
+        autoRenew: updatedAutoRenew,
+        cost: updatedCost,
+        vendor: updatedVendor,
+      },
+      select: LICENSE_SELECT,
+    });
   }
 
   async renew(id: string) {
@@ -158,48 +187,39 @@ export class LicensesService {
       year: 'numeric',
     });
 
-    await this.prisma.$executeRawUnsafe(
-      `UPDATE "licenses" SET
-        "status" = 'Active',
-        "expiry" = $1,
-        "autoRenew" = true,
-        "updatedAt" = NOW()
-      WHERE "id" = $2`,
-      formattedExpiry,
-      id,
-    );
-
-    return this.findOne(id);
+    return this.prisma.license.update({
+      where: { id },
+      data: {
+        status: 'Active',
+        expiry: formattedExpiry,
+        autoRenew: true,
+      },
+      select: LICENSE_SELECT,
+    });
   }
 
   async remove(id: string) {
     await this.findOne(id);
-    await this.prisma.$executeRawUnsafe(
-      `DELETE FROM "licenses" WHERE "id" = $1`,
-      id,
-    );
+    await this.prisma.license.delete({
+      where: { id },
+    });
     return { success: true, message: `License ${id} deleted successfully` };
   }
 
   async getStats() {
-    const list: any[] = await this.prisma.$queryRawUnsafe(
-      `SELECT * FROM "licenses"`,
-    );
+    const [total, active, expiring, seatStats] = await Promise.all([
+      this.prisma.license.count(),
+      this.prisma.license.count({ where: { status: 'Active' } }),
+      this.prisma.license.count({ where: { status: 'Expiring Soon' } }),
+      this.prisma.license.aggregate({
+        _sum: { seats: true, totalSeats: true },
+      }),
+    ]);
 
-    const total = list.length;
-    const active = list.filter((l) => l.status === 'Active').length;
-    const expiring = list.filter((l) => l.status === 'Expiring Soon').length;
+    const totalSeats = seatStats._sum.totalSeats || 0;
+    const totalUsed = seatStats._sum.seats || 0;
     const avgUtilization =
-      total > 0
-        ? Math.round(
-            (list.reduce(
-              (acc, curr) => acc + curr.seats / (curr.totalSeats || 1),
-              0,
-            ) /
-              total) *
-              100,
-          )
-        : 0;
+      total > 0 && totalSeats > 0 ? Math.round((totalUsed / totalSeats) * 100) : 0;
 
     return {
       total,

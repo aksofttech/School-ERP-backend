@@ -6,12 +6,14 @@ import {
   Patch,
   Param,
   Delete,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { MarksService } from './marks.service';
 import { CreateMarkDto } from './dto/create-mark.dto';
 import { UpdateMarkDto } from './dto/update-mark.dto';
 import { BulkMarksDto } from './dto/bulk-marks.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -44,12 +46,20 @@ export class MarksController {
 
   @Get('exam/:examId')
   @Roles(Role.SCHOOL_ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT)
-  findAll(@Param('examId') examId: string, @CurrentUser() user: any) {
-    return this.marksService.findAll(examId, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  findAll(
+    @Param('examId') examId: string,
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.marksService.findAll(
+      examId,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get(':id')

@@ -8,6 +8,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { NotificationsService } from './notifications.service';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 
 @Controller('notifications')
@@ -16,19 +17,19 @@ export class NotificationsController {
   constructor(private readonly notificationsService: NotificationsService) {}
 
   /**
-   * Get recent notifications for the logged-in user
+   * Get recent notifications for the logged-in user (paginated, max 50)
    */
   @Get()
-  async findAll(@Request() req, @Query('limit') limit?: number) {
-    return this.notificationsService.findAll(req.user.userId, limit || 20);
+  async findAll(@Request() req, @Query() paginationDto: PaginationDto) {
+    return this.notificationsService.findAll(req.user.userId, paginationDto);
   }
 
   /**
-   * Get unread notifications for the bell icon
+   * Get unread notifications for the bell icon (paginated, max 50)
    */
   @Get('unread')
-  async findAllUnread(@Request() req) {
-    return this.notificationsService.findAllUnread(req.user.userId);
+  async findAllUnread(@Request() req, @Query() paginationDto: PaginationDto) {
+    return this.notificationsService.findAllUnread(req.user.userId, paginationDto);
   }
 
   /**

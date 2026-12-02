@@ -9,13 +9,27 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateStudentDto } from './dto/create-student.dto';
 import { UpdateStudentDto } from './dto/update-student.dto';
 import { ListStudentsDto } from './dto/list-students.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import {
+  PaginationDto,
+  PaginatedResult,
+  normalizePagination,
+} from '../common/utils/pagination.dto';
+import {
+  RedisCacheService,
+} from '../common/cache/redis-cache.service';
+import {
+  ensureUniqueUserPhone,
+  validateStudentDates,
+} from '../common/utils/business-validation';
 import * as bcrypt from 'bcrypt';
 import { Role, Gender } from '@prisma/client';
 
 @Injectable()
 export class StudentsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   /**
    * Create student linked to User
@@ -65,6 +79,12 @@ export class StudentsService {
     if (existingUser) {
       throw new ConflictException('User with this email already exists');
     }
+
+    // Validate duplicate phone number
+    await ensureUniqueUserPhone(this.prisma, phone, undefined, 'Student');
+
+    // Validate DOB (past) and Admission Date (> DOB)
+    validateStudentDates(dob, createStudentDto.admissionDate);
 
     // Verify class exists and belongs to the school
     const classEntity = await this.prisma.class.findUnique({
@@ -139,7 +159,7 @@ export class StudentsService {
     );
 
     // Use transaction to create user and student atomically
-    return await this.prisma.$transaction(async (tx) => {
+    const createdStudent = await this.prisma.$transaction(async (tx) => {
       // Create user
       const user = await tx.user.create({
         data: {
@@ -248,7 +268,11 @@ export class StudentsService {
             parentMotherName?.split(' ').slice(1).join(' ') ||
             'User';
 
-          const parentHashedPassword = await bcrypt.hash('parent@123', 10);
+          const parentHashedPassword = await bcrypt.hash('Parent@1234', 10);
+
+          if (parentPhone) {
+            await ensureUniqueUserPhone(tx, parentPhone, undefined, 'Parent');
+          }
 
           parentUser = await tx.user.create({
             data: {
@@ -334,6 +358,13 @@ export class StudentsService {
         },
       });
     });
+
+    await Promise.all([
+      this.cache.delByPrefix('dashboard:'),
+      this.cache.delByPrefix('classes:'),
+    ]);
+
+    return createdStudent;
   }
 
   /**
@@ -402,15 +433,13 @@ export class StudentsService {
     }
 
     const {
-      page = 1,
-      limit = 10,
       classId,
       sectionId,
       search,
       sortBy,
       sortOrder = 'asc',
     } = listStudentsDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(listStudentsDto, 10);
 
     const where: any = {};
 
@@ -544,6 +573,7 @@ export class StudentsService {
   async findByClass(
     classId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     if (
       currentUser.role !== Role.SCHOOL_ADMIN &&
@@ -560,9 +590,12 @@ export class StudentsService {
       );
     }
 
+    const { page, limit, skip } = normalizePagination(paginationDto, 10);
+
     // Verify class exists and belongs to the school
     const classEntity = await this.prisma.class.findUnique({
       where: { id: classId },
+      select: { id: true, name: true, schoolId: true },
     });
 
     if (!classEntity) {
@@ -575,44 +608,58 @@ export class StudentsService {
       );
     }
 
-    const students = await this.prisma.student.findMany({
-      where: {
-        classId,
-        schoolId: currentUser.schoolId,
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            email: true,
-            firstName: true,
-            lastName: true,
-            phone: true,
-            isActive: true,
+    const where = {
+      classId,
+      schoolId: currentUser.schoolId,
+    };
+
+    const [students, total] = await Promise.all([
+      this.prisma.student.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          rollNumber: true,
+          gender: true,
+          dob: true,
+          userId: true,
+          classId: true,
+          sectionId: true,
+          user: {
+            select: {
+              id: true,
+              email: true,
+              firstName: true,
+              lastName: true,
+              phone: true,
+              isActive: true,
+            },
           },
-        },
-        section: {
-          select: {
-            id: true,
-            name: true,
+          section: {
+            select: {
+              id: true,
+              name: true,
+            },
           },
-        },
-        parents: {
-          select: {
-            id: true,
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-                email: true,
+          parents: {
+            select: {
+              id: true,
+              user: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                  email: true,
+                },
               },
             },
           },
         },
-      },
-      orderBy: { rollNumber: 'asc' },
-    });
+        orderBy: { rollNumber: 'asc' },
+      }),
+      this.prisma.student.count({ where }),
+    ]);
 
     return {
       class: {
@@ -620,6 +667,13 @@ export class StudentsService {
         name: classEntity.name,
       },
       students,
+      data: students,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
     };
   }
 
@@ -715,6 +769,7 @@ export class StudentsService {
   async getDocuments(
     id: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     const student = await this.prisma.student.findUnique({
       where: { id },
@@ -747,18 +802,49 @@ export class StudentsService {
       );
     }
 
-    return this.prisma.document.findMany({
-      where: { studentId: id },
-      include: {
-        uploadedByUser: {
-          select: {
-            firstName: true,
-            lastName: true,
+    const { page, limit, skip } = normalizePagination(paginationDto, 10);
+    const where = { studentId: id };
+
+    const [data, total] = await Promise.all([
+      this.prisma.document.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          fileName: true,
+          fileType: true,
+          s3Key: true,
+          s3Url: true,
+          fileSize: true,
+          documentType: true,
+          description: true,
+          studentId: true,
+          uploadedBy: true,
+          schoolId: true,
+          createdAt: true,
+          updatedAt: true,
+          uploadedByUser: {
+            select: {
+              firstName: true,
+              lastName: true,
+            },
           },
         },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.document.count({ where }),
+    ]);
+
+    return {
+      data,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
       },
-      orderBy: { createdAt: 'desc' },
-    });
+    };
   }
 
   /**
@@ -795,6 +881,27 @@ export class StudentsService {
       );
     }
 
+    // Validate DOB and Admission Date on update
+    if (
+      updateStudentDto.dob !== undefined ||
+      updateStudentDto.admissionDate !== undefined
+    ) {
+      validateStudentDates(
+        updateStudentDto.dob ?? student.dob,
+        updateStudentDto.admissionDate,
+      );
+    }
+
+    // Validate duplicate phone number on update
+    if (updateStudentDto.phone) {
+      await ensureUniqueUserPhone(
+        this.prisma,
+        updateStudentDto.phone,
+        student.userId,
+        'Student',
+      );
+    }
+
     // If class or section is being updated, validate them
     if (updateStudentDto.classId || updateStudentDto.sectionId) {
       const classId = updateStudentDto.classId || student.classId;
@@ -813,8 +920,8 @@ export class StudentsService {
         throw new ForbiddenException('Class must belong to the same school');
       }
 
-      // Verify section exists and belongs to class
-      if (updateStudentDto.sectionId) {
+      // Verify section exists, belongs to class, and belongs to school
+      if (sectionId) {
         const section = await this.prisma.section.findUnique({
           where: { id: sectionId },
         });
@@ -827,6 +934,10 @@ export class StudentsService {
           throw new BadRequestException(
             'Section does not belong to the specified class',
           );
+        }
+
+        if (section.schoolId && section.schoolId !== currentUser.schoolId) {
+          throw new ForbiddenException('Section must belong to the same school');
         }
       }
     }
@@ -875,7 +986,15 @@ export class StudentsService {
     const updatedStudent = await this.prisma.student.update({
       where: { id },
       data: updateData,
-      include: {
+      select: {
+        id: true,
+        rollNumber: true,
+        gender: true,
+        dob: true,
+        userId: true,
+        classId: true,
+        sectionId: true,
+        schoolId: true,
         user: {
           select: {
             id: true,
@@ -914,6 +1033,11 @@ export class StudentsService {
       },
     });
 
+    await Promise.all([
+      this.cache.delByPrefix('dashboard:'),
+      this.cache.delByPrefix('classes:'),
+    ]);
+
     return updatedStudent;
   }
 
@@ -951,7 +1075,7 @@ export class StudentsService {
     }
 
     // Use transaction to delete student and user
-    return await this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       // 1. Delete dependent student records
       await tx.attendance.deleteMany({ where: { studentId: id } });
       await tx.fee.deleteMany({ where: { studentId: id } });
@@ -976,6 +1100,13 @@ export class StudentsService {
         message: `Student has been deleted successfully along with all associated records`,
       };
     });
+
+    await Promise.all([
+      this.cache.delByPrefix('dashboard:'),
+      this.cache.delByPrefix('classes:'),
+    ]);
+
+    return result;
   }
 
   /**
@@ -1026,6 +1157,11 @@ export class StudentsService {
         sectionId: null, // Reset section on promotion as sections might differ
       },
     });
+
+    await Promise.all([
+      this.cache.delByPrefix('dashboard:'),
+      this.cache.delByPrefix('classes:'),
+    ]);
 
     return {
       message: `Successfully promoted ${result.count} students`,

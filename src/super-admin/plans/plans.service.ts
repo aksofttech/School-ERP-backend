@@ -9,11 +9,16 @@ import { UpdatePlanDto } from './dto/update-plan.dto';
 import {
   PaginationDto,
   PaginatedResult,
+  normalizePagination,
 } from '../../common/utils/pagination.dto';
+import { CACHE_TTL, RedisCacheService } from '../../common/cache/redis-cache.service';
 
 @Injectable()
 export class PlansService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   async create(createPlanDto: CreatePlanDto, userId: string, ip?: string) {
     const { name, description, price, duration } = createPlanDto;
@@ -47,32 +52,50 @@ export class PlansService {
         },
       });
 
+      await this.cache.delByPrefix('plans:');
+
       return plan;
     });
   }
 
   async findAll(paginationDto: PaginationDto): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 10 } = paginationDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(paginationDto, 20);
+    const cacheKey = `plans:list:p${page}:l${limit}`;
 
-    const [data, total] = await Promise.all([
-      this.prisma.plan.findMany({
-        skip,
-        take: limit,
-        orderBy: { createdAt: 'desc' },
-      }),
-      this.prisma.plan.count(),
-    ]);
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const [data, total] = await Promise.all([
+          this.prisma.plan.findMany({
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              name: true,
+              description: true,
+              price: true,
+              duration: true,
+              isActive: true,
+              createdAt: true,
+              updatedAt: true,
+            },
+            orderBy: { createdAt: 'desc' },
+          }),
+          this.prisma.plan.count(),
+        ]);
 
-    return {
-      data,
-      meta: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
+        return {
+          data,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        };
       },
-    };
+      CACHE_TTL.SETTINGS_SECONDS,
+    );
   }
 
   async findOne(id: string) {
@@ -130,6 +153,8 @@ export class PlansService {
         },
       });
 
+      await this.cache.delByPrefix('plans:');
+
       return updatedPlan;
     });
   }
@@ -156,6 +181,8 @@ export class PlansService {
           ip: ip || null,
         },
       });
+
+      await this.cache.delByPrefix('plans:');
 
       return {
         message: `Plan ${plan.name} has been deleted`,

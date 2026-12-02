@@ -9,3 +9,9 @@ export class AddMessageDto {
   @IsNotEmpty()
   message: string;
 }
+
+export class AddTicketMessageDto {
+  @IsString()
+  @IsNotEmpty()
+  message: string;
+}

@@ -8,11 +8,16 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateSectionDto } from './dto/create-section.dto';
 import { UpdateSectionDto } from './dto/update-section.dto';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 import { Role } from '@prisma/client';
 
 @Injectable()
 export class SectionsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   /**
    * Create section under a class
@@ -37,6 +42,7 @@ export class SectionsService {
     // Verify the class exists and belongs to the school
     const classEntity = await this.prisma.class.findUnique({
       where: { id: classId },
+      select: { id: true, schoolId: true },
     });
 
     if (!classEntity) {
@@ -55,6 +61,7 @@ export class SectionsService {
         name,
         classId,
       },
+      select: { id: true },
     });
 
     if (existingSection) {
@@ -70,7 +77,12 @@ export class SectionsService {
         classId,
         schoolId: currentUser.schoolId,
       },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        classId: true,
+        schoolId: true,
+        createdAt: true,
         class: {
           select: {
             id: true,
@@ -85,16 +97,22 @@ export class SectionsService {
       },
     });
 
+    await Promise.all([
+      this.cache.delByPrefix(`sections:class:${classId}:`),
+      this.cache.delByPrefix(`classes:school:${currentUser.schoolId}:`),
+    ]);
+
     return section;
   }
 
   /**
-   * List all sections for a class
+   * List sections for a class (paginated, max 50 items per page, cached 10 min)
    */
   async findAllByClass(
     classId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
-  ) {
+    paginationDto?: PaginationDto,
+  ): Promise<PaginatedResult<any>> {
     if (
       currentUser.role !== Role.SCHOOL_ADMIN &&
       currentUser.role !== Role.TEACHER &&
@@ -112,6 +130,7 @@ export class SectionsService {
     // Verify the class exists and belongs to the school
     const classEntity = await this.prisma.class.findUnique({
       where: { id: classId },
+      select: { id: true, schoolId: true },
     });
 
     if (!classEntity) {
@@ -124,19 +143,47 @@ export class SectionsService {
       );
     }
 
-    const sections = await this.prisma.section.findMany({
-      where: { classId },
-      include: {
-        _count: {
-          select: {
-            students: true,
-          },
-        },
-      },
-      orderBy: { name: 'asc' },
-    });
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const cacheKey = `sections:class:${classId}:school:${currentUser.schoolId}:p${page}:l${limit}`;
 
-    return sections;
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const where = { classId };
+        const [data, total] = await Promise.all([
+          this.prisma.section.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              name: true,
+              classId: true,
+              schoolId: true,
+              createdAt: true,
+              _count: {
+                select: {
+                  students: true,
+                },
+              },
+            },
+            orderBy: { name: 'asc' },
+          }),
+          this.prisma.section.count({ where }),
+        ]);
+
+        return {
+          data,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        };
+      },
+      CACHE_TTL.LIST_SECONDS,
+    );
   }
 
   /**
@@ -158,7 +205,12 @@ export class SectionsService {
 
     const section = await this.prisma.section.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        classId: true,
+        schoolId: true,
+        createdAt: true,
         class: {
           select: {
             id: true,
@@ -208,8 +260,17 @@ export class SectionsService {
 
     const section = await this.prisma.section.findUnique({
       where: { id },
-      include: {
-        class: true,
+      select: {
+        id: true,
+        name: true,
+        classId: true,
+        schoolId: true,
+        class: {
+          select: {
+            id: true,
+            schoolId: true,
+          },
+        },
       },
     });
 
@@ -244,7 +305,11 @@ export class SectionsService {
     const updatedSection = await this.prisma.section.update({
       where: { id },
       data: updateSectionDto,
-      include: {
+      select: {
+        id: true,
+        name: true,
+        classId: true,
+        schoolId: true,
         class: {
           select: {
             id: true,
@@ -258,6 +323,11 @@ export class SectionsService {
         },
       },
     });
+
+    await Promise.all([
+      this.cache.delByPrefix(`sections:class:${section.classId}:`),
+      this.cache.delByPrefix(`classes:school:${currentUser.schoolId}:`),
+    ]);
 
     return updatedSection;
   }
@@ -317,6 +387,11 @@ export class SectionsService {
     await this.prisma.section.delete({
       where: { id },
     });
+
+    await Promise.all([
+      this.cache.delByPrefix(`sections:class:${section.classId}:`),
+      this.cache.delByPrefix(`classes:school:${currentUser.schoolId}:`),
+    ]);
 
     return {
       message: `Section "${section.name}" has been deleted successfully`,

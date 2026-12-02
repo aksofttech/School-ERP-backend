@@ -8,7 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateHomeworkDto } from './dto/create-homework.dto';
 import { UpdateHomeworkDto } from './dto/update-homework.dto';
 import { ListHomeworkDto } from './dto/list-homework.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 
 @Injectable()
@@ -168,8 +168,8 @@ export class HomeworkService {
     listHomeworkDto: ListHomeworkDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 50, classId, subjectId } = listHomeworkDto;
-    const skip = (page - 1) * limit;
+    const { classId, subjectId } = listHomeworkDto;
+    const { page, limit, skip } = normalizePagination(listHomeworkDto, 20);
 
     const where: any = {};
 
@@ -281,13 +281,14 @@ export class HomeworkService {
   async findByClass(
     classId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     if (currentUser.role === Role.STUDENT) {
-      // Verify student belongs to the class
       const student = await this.prisma.student.findFirst({
         where: {
           userId: currentUser.userId,
         },
+        select: { classId: true },
       });
 
       if (!student) {
@@ -299,26 +300,26 @@ export class HomeworkService {
           'Access denied. You can only view homework for your class',
         );
       }
-    } else if (currentUser.role === Role.TEACHER) {
-      // TEACHER can view homework for classes in their school
-      if (!currentUser.schoolId) {
-        throw new ForbiddenException(
-          'Teacher must be associated with a school',
-        );
-      }
+    } else if (
+      currentUser.role === Role.TEACHER ||
+      currentUser.role === Role.SCHOOL_ADMIN ||
+      currentUser.role === Role.SUPER_ADMIN
+    ) {
+      if (currentUser.schoolId) {
+        const classEntity = await this.prisma.class.findUnique({
+          where: { id: classId },
+          select: { id: true, schoolId: true },
+        });
 
-      const classEntity = await this.prisma.class.findUnique({
-        where: { id: classId },
-      });
+        if (!classEntity) {
+          throw new NotFoundException(`Class with ID ${classId} not found`);
+        }
 
-      if (!classEntity) {
-        throw new NotFoundException(`Class with ID ${classId} not found`);
-      }
-
-      if (classEntity.schoolId !== currentUser.schoolId) {
-        throw new ForbiddenException(
-          'Access denied. You can only view homework for classes in your school',
-        );
+        if (classEntity.schoolId !== currentUser.schoolId) {
+          throw new ForbiddenException(
+            'Access denied. You can only view homework for classes in your school',
+          );
+        }
       }
     } else {
       throw new ForbiddenException(
@@ -326,37 +327,61 @@ export class HomeworkService {
       );
     }
 
-    const homeworks = await this.prisma.homework.findMany({
-      where: { classId },
-      include: {
-        subject: {
-          select: {
-            id: true,
-            name: true,
-            code: true,
+    const { page, limit, skip } = normalizePagination(paginationDto, 20);
+    const where = { classId };
+
+    const [homeworks, total] = await Promise.all([
+      this.prisma.homework.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          title: true,
+          description: true,
+          classId: true,
+          subjectId: true,
+          teacherId: true,
+          dueDate: true,
+          createdAt: true,
+          subject: {
+            select: {
+              id: true,
+              name: true,
+              code: true,
+            },
           },
-        },
-        teacher: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
+          teacher: {
+            select: {
+              id: true,
+              user: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                },
               },
             },
           },
         },
-      },
-      orderBy: { dueDate: 'asc' },
-    });
+        orderBy: { dueDate: 'asc' },
+      }),
+      this.prisma.homework.count({ where }),
+    ]);
 
     return {
       class: {
         id: classId,
       },
       homeworks,
-      total: homeworks.length,
+      data: homeworks,
+      total,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
     };
   }
 

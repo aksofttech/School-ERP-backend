@@ -4,18 +4,27 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { ensureUniqueSchoolPhone } from '../../common/utils/business-validation';
 import { CreateSchoolDto } from './dto/create-school.dto';
 import { UpdateSchoolDto } from './dto/update-school.dto';
 import {
   PaginationDto,
   PaginatedResult,
+  normalizePagination,
 } from '../../common/utils/pagination.dto';
+import {
+  RedisCacheService,
+  CACHE_TTL,
+} from '../../common/cache/redis-cache.service';
 import * as bcrypt from 'bcrypt';
 import { Role } from '@prisma/client';
 
 @Injectable()
 export class SchoolsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   async create(createSchoolDto: CreateSchoolDto, userId: string, ip?: string) {
     const {
@@ -41,6 +50,8 @@ export class SchoolsService {
         'School with this email or code already exists',
       );
     }
+
+    await ensureUniqueSchoolPhone(this.prisma, phone);
 
     // Check if admin email already exists
     const existingUser = await this.prisma.user.findUnique({
@@ -71,7 +82,7 @@ export class SchoolsService {
     const hashedPassword = await bcrypt.hash(adminPassword, 10);
 
     // Use transaction to create school and admin user atomically
-    return await this.prisma.$transaction(async (tx) => {
+    const createdSchool = await this.prisma.$transaction(async (tx) => {
       // Create school
       const school = await tx.school.create({
         data: {
@@ -106,54 +117,74 @@ export class SchoolsService {
 
       return school;
     });
+
+    await Promise.all([
+      this.cache.delByPrefix('schools:'),
+      this.cache.delByPrefix('dashboard:'),
+    ]);
+
+    return createdSchool;
   }
 
   async findAll(paginationDto: PaginationDto): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 10 } = paginationDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(paginationDto, 10);
 
-    const [data, total] = await Promise.all([
-      this.prisma.school.findMany({
-        skip,
-        take: limit,
-        orderBy: { createdAt: 'desc' },
-        include: {
-          users: {
-            where: { role: Role.SCHOOL_ADMIN },
+    return this.cache.getOrSet(
+      `schools:list:${page}:${limit}`,
+      async () => {
+        const [data, total] = await Promise.all([
+          this.prisma.school.findMany({
+            skip,
+            take: limit,
+            orderBy: { createdAt: 'desc' },
             select: {
               id: true,
-              firstName: true,
-              lastName: true,
-              email: true,
+              name: true,
+              code: true,
+              address: true,
               phone: true,
+              email: true,
+              createdAt: true,
+              updatedAt: true,
+              users: {
+                where: { role: Role.SCHOOL_ADMIN },
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                  email: true,
+                  phone: true,
+                },
+                take: 1,
+              },
+              _count: {
+                select: {
+                  users: true,
+                  students: true,
+                  teachers: true,
+                  parents: true,
+                  classes: true,
+                  sections: true,
+                  subjects: true,
+                },
+              },
             },
-            take: 1,
-          },
-          _count: {
-            select: {
-              users: true,
-              students: true,
-              teachers: true,
-              parents: true,
-              classes: true,
-              sections: true,
-              subjects: true,
-            },
-          },
-        },
-      }),
-      this.prisma.school.count(),
-    ]);
+          }),
+          this.prisma.school.count(),
+        ]);
 
-    return {
-      data,
-      meta: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
+        return {
+          data,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        };
       },
-    };
+      CACHE_TTL.LIST_SECONDS,
+    );
   }
 
   async findOne(id: string) {
@@ -282,7 +313,11 @@ export class SchoolsService {
       }
     }
 
-    return await this.prisma.$transaction(async (tx) => {
+    if (updateSchoolDto.phone && updateSchoolDto.phone !== school.phone) {
+      await ensureUniqueSchoolPhone(this.prisma, updateSchoolDto.phone, id);
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
       const updatedSchool = await tx.school.update({
         where: { id },
         data: updateSchoolDto,
@@ -299,6 +334,13 @@ export class SchoolsService {
 
       return updatedSchool;
     });
+
+    await Promise.all([
+      this.cache.delByPrefix('schools:'),
+      this.cache.delByPrefix('dashboard:'),
+    ]);
+
+    return updated;
   }
 
   async deactivate(id: string, userId: string, ip?: string) {
@@ -310,7 +352,7 @@ export class SchoolsService {
       throw new NotFoundException(`School with ID ${id} not found`);
     }
 
-    return await this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       // Deactivate all users associated with the school
       await tx.user.updateMany({
         where: { schoolId: id },
@@ -330,6 +372,13 @@ export class SchoolsService {
         message: `School ${school.name} and all associated users have been deactivated`,
       };
     });
+
+    await Promise.all([
+      this.cache.delByPrefix('schools:'),
+      this.cache.delByPrefix('dashboard:'),
+    ]);
+
+    return result;
   }
 
   private generateSchoolCode(name: string): string {

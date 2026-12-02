@@ -20,3 +20,13 @@ export class ListAuditLogsDto extends PaginationDto {
   @IsDateString()
   endDate?: string;
 }
+
+export class AuditStatsQueryDto {
+  @IsOptional()
+  @IsDateString()
+  startDate?: string;
+
+  @IsOptional()
+  @IsDateString()
+  endDate?: string;
+}

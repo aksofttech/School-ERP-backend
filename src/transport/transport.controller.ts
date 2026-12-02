@@ -14,6 +14,7 @@ import { CreateVehicleDto } from './dto/create-vehicle.dto';
 import { UpdateVehicleDto } from './dto/update-vehicle.dto';
 import { AssignRouteDto } from './dto/assign-route.dto';
 import { ListVehiclesDto } from './dto/list-vehicles.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -62,12 +63,20 @@ export class TransportController {
 
   @Get('vehicles/:id/students')
   @Roles(Role.SCHOOL_ADMIN, Role.SUPER_ADMIN)
-  getVehicleStudents(@Param('id') id: string, @CurrentUser() user: any) {
-    return this.transportService.getVehicleStudents(id, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  getVehicleStudents(
+    @Param('id') id: string,
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.transportService.getVehicleStudents(
+      id,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Post('routes/assign')

@@ -13,6 +13,7 @@ import { FeesService } from './fees.service';
 import { CreateFeeDto } from './dto/create-fee.dto';
 import { UpdateFeeDto } from './dto/update-fee.dto';
 import { ListFeesDto } from './dto/list-fees.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -57,13 +58,18 @@ export class FeesController {
   @Roles(Role.SCHOOL_ADMIN, Role.SUPER_ADMIN, Role.PARENT)
   getStudentFeeHistory(
     @Param('studentId') studentId: string,
+    @Query() paginationDto: PaginationDto,
     @CurrentUser() user: any,
   ) {
-    return this.feesService.getStudentFeeHistory(studentId, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+    return this.feesService.getStudentFeeHistory(
+      studentId,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get(':id')

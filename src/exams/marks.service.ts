@@ -9,6 +9,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateMarkDto } from './dto/create-mark.dto';
 import { UpdateMarkDto } from './dto/update-mark.dto';
 import { BulkMarksDto } from './dto/bulk-marks.dto';
+import { PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 
 @Injectable()
@@ -218,67 +219,76 @@ export class MarksService {
       throw new BadRequestException('Marks cannot be negative');
     }
 
-    // Upsert all marks in transaction
+    // Upsert all marks in transaction (batch lookup prevents N+1 queries)
     return await this.prisma.$transaction(async (tx) => {
-      const results = await Promise.all(
-        marks.map(async (mark) => {
-          const existing = await tx.examResult.findFirst({
-            where: {
-              examId,
-              studentId: mark.studentId,
-            },
-          });
+      const existingRows = await tx.examResult.findMany({
+        where: {
+          examId,
+          studentId: { in: studentIds },
+        },
+        select: { id: true, studentId: true },
+      });
+      const existingMap = new Map(existingRows.map((r) => [r.studentId, r.id]));
 
-          if (existing) {
-            return tx.examResult.update({
-              where: { id: existing.id },
+      const toCreate: { examId: string; studentId: string; marks: number }[] = [];
+      const updateOps: Promise<any>[] = [];
+
+      for (const mark of marks) {
+        const existingId = existingMap.get(mark.studentId);
+        if (existingId) {
+          updateOps.push(
+            tx.examResult.update({
+              where: { id: existingId },
               data: { marks: mark.marks },
-              include: {
-                student: {
-                  include: {
-                    user: {
-                      select: {
-                        id: true,
-                        firstName: true,
-                        lastName: true,
-                      },
-                    },
-                  },
+              select: { id: true, studentId: true, marks: true },
+            }),
+          );
+        } else {
+          toCreate.push({
+            examId,
+            studentId: mark.studentId,
+            marks: mark.marks,
+          });
+        }
+      }
+
+      if (toCreate.length > 0) {
+        await tx.examResult.createMany({ data: toCreate });
+      }
+      if (updateOps.length > 0) {
+        await Promise.all(updateOps);
+      }
+
+      const savedResults = await tx.examResult.findMany({
+        where: { examId, studentId: { in: studentIds } },
+        select: {
+          id: true,
+          marks: true,
+          examId: true,
+          studentId: true,
+          student: {
+            select: {
+              id: true,
+              rollNumber: true,
+              user: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
                 },
               },
-            });
-          } else {
-            return tx.examResult.create({
-              data: {
-                examId,
-                studentId: mark.studentId,
-                marks: mark.marks,
-              },
-              include: {
-                student: {
-                  include: {
-                    user: {
-                      select: {
-                        id: true,
-                        firstName: true,
-                        lastName: true,
-                      },
-                    },
-                  },
-                },
-              },
-            });
-          }
-        }),
-      );
+            },
+          },
+        },
+      });
 
       return {
-        message: `Marks recorded for ${results.length} student(s)`,
+        message: `Marks recorded for ${marks.length} student(s)`,
         exam: {
           id: exam.id,
           name: exam.name,
         },
-        results,
+        results: savedResults,
       };
     });
   }
@@ -291,12 +301,20 @@ export class MarksService {
   async findAll(
     examId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     // Verify exam exists
     const exam = await this.prisma.exam.findUnique({
       where: { id: examId },
-      include: {
-        class: true,
+      select: {
+        id: true,
+        name: true,
+        type: true,
+        date: true,
+        classId: true,
+        class: {
+          select: { schoolId: true },
+        },
       },
     });
 
@@ -355,33 +373,47 @@ export class MarksService {
       );
     }
 
-    const results = await this.prisma.examResult.findMany({
-      where: { examId },
-      include: {
-        student: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const where = { examId };
+
+    const [results, total] = await Promise.all([
+      this.prisma.examResult.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          marks: true,
+          examId: true,
+          studentId: true,
+          student: {
+            select: {
+              id: true,
+              rollNumber: true,
+              user: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                },
               },
-            },
-            class: {
-              select: {
-                id: true,
-                name: true,
+              class: {
+                select: {
+                  id: true,
+                  name: true,
+                },
               },
             },
           },
         },
-      },
-      orderBy: {
-        student: {
-          rollNumber: 'asc',
+        orderBy: {
+          student: {
+            rollNumber: 'asc',
+          },
         },
-      },
-    });
+      }),
+      this.prisma.examResult.count({ where }),
+    ]);
 
     return {
       exam: {
@@ -391,7 +423,14 @@ export class MarksService {
         date: exam.date,
       },
       results,
-      total: results.length,
+      data: results,
+      total,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
     };
   }
 

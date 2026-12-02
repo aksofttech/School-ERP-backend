@@ -7,11 +7,16 @@ import { PrismaService } from '../prisma/prisma.service';
 import { AttendanceReportDto } from './dto/attendance-report.dto';
 import { FeesReportDto } from './dto/fees-report.dto';
 import { ExamsReportDto } from './dto/exams-report.dto';
+import { normalizePagination } from '../common/utils/pagination.dto';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 import { Role, AttendanceStatus, FeeStatus } from '@prisma/client';
 
 @Injectable()
 export class ReportsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   /**
    * Calculate fee status (overdue detection)
@@ -42,6 +47,7 @@ export class ReportsService {
     currentUser: { userId: string; role: Role; schoolId?: string },
   ) {
     const { studentId, classId, startDate, endDate } = attendanceReportDto;
+    const { page, limit, skip } = normalizePagination(attendanceReportDto, 50);
 
     // Build where clause based on role
     const where: any = {};
@@ -52,6 +58,7 @@ export class ReportsService {
         where: {
           userId: currentUser.userId,
         },
+        select: { id: true },
       });
 
       if (!student) {
@@ -65,8 +72,9 @@ export class ReportsService {
         where: {
           userId: currentUser.userId,
         },
-        include: {
-          students: true,
+        select: {
+          id: true,
+          students: { select: { id: true } },
         },
       });
 
@@ -85,7 +93,10 @@ export class ReportsService {
             late: 0,
             attendancePercentage: '0.00%',
           },
+          byStudent: [],
           details: [],
+          data: [],
+          meta: { page, limit, total: 0, totalPages: 0 },
         };
       }
 
@@ -133,93 +144,125 @@ export class ReportsService {
       }
     }
 
-    // Get all attendance records
-    const attendanceRecords = await this.prisma.attendance.findMany({
-      where,
-      include: {
-        student: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-              },
-            },
-            class: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
-            section: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
-          },
-        },
-      },
-      orderBy: { date: 'desc' },
-    });
+    const cacheKey = `reports:attendance:${currentUser.userId}:${currentUser.schoolId || 'global'}:${JSON.stringify({ studentId, classId, startDate, endDate, page, limit })}`;
 
-    // Calculate aggregated statistics
-    const totalRecords = attendanceRecords.length;
-    const present = attendanceRecords.filter(
-      (a) => a.status === AttendanceStatus.PRESENT,
-    ).length;
-    const absent = attendanceRecords.filter(
-      (a) => a.status === AttendanceStatus.ABSENT,
-    ).length;
-    const late = attendanceRecords.filter(
-      (a) => a.status === AttendanceStatus.LATE,
-    ).length;
-    const attendancePercentage =
-      totalRecords > 0 ? ((present / totalRecords) * 100).toFixed(2) : '0.00';
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const [attendanceRecords, statusGroups] = await Promise.all([
+          this.prisma.attendance.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              date: true,
+              status: true,
+              studentId: true,
+              createdAt: true,
+              student: {
+                select: {
+                  id: true,
+                  rollNumber: true,
+                  classId: true,
+                  sectionId: true,
+                  user: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                    },
+                  },
+                  class: {
+                    select: {
+                      id: true,
+                      name: true,
+                    },
+                  },
+                  section: {
+                    select: {
+                      id: true,
+                      name: true,
+                    },
+                  },
+                },
+              },
+            },
+            orderBy: { date: 'desc' },
+          }),
+          this.prisma.attendance.groupBy({
+            by: ['status'],
+            where,
+            _count: { _all: true },
+          }),
+        ]);
 
-    // Group by student for detailed breakdown
-    const studentStats = attendanceRecords.reduce(
-      (acc, record) => {
-        const studentId = record.studentId;
-        if (!acc[studentId]) {
-          acc[studentId] = {
-            student: record.student,
-            total: 0,
-            present: 0,
-            absent: 0,
-            late: 0,
-          };
+        let present = 0;
+        let absent = 0;
+        let late = 0;
+        let totalRecords = 0;
+        for (const group of statusGroups) {
+          const cnt = group._count._all;
+          totalRecords += cnt;
+          if (group.status === AttendanceStatus.PRESENT) present = cnt;
+          else if (group.status === AttendanceStatus.ABSENT) absent = cnt;
+          else if (group.status === AttendanceStatus.LATE) late = cnt;
         }
-        acc[studentId].total++;
-        if (record.status === AttendanceStatus.PRESENT)
-          acc[studentId].present++;
-        if (record.status === AttendanceStatus.ABSENT) acc[studentId].absent++;
-        if (record.status === AttendanceStatus.LATE) acc[studentId].late++;
-        return acc;
+        const attendancePercentage =
+          totalRecords > 0 ? ((present / totalRecords) * 100).toFixed(2) : '0.00';
+
+        // Group paginated slice by student for breakdown
+        const studentStats = attendanceRecords.reduce(
+          (acc, record) => {
+            const stId = record.studentId;
+            if (!acc[stId]) {
+              acc[stId] = {
+                student: record.student,
+                total: 0,
+                present: 0,
+                absent: 0,
+                late: 0,
+              };
+            }
+            acc[stId].total++;
+            if (record.status === AttendanceStatus.PRESENT)
+              acc[stId].present++;
+            if (record.status === AttendanceStatus.ABSENT) acc[stId].absent++;
+            if (record.status === AttendanceStatus.LATE) acc[stId].late++;
+            return acc;
+          },
+          {} as Record<string, any>,
+        );
+
+        const studentDetails = Object.values(studentStats).map((stat: any) => ({
+          ...stat,
+          attendancePercentage:
+            stat.total > 0
+              ? ((stat.present / stat.total) * 100).toFixed(2)
+              : '0.00',
+        }));
+
+        return {
+          summary: {
+            totalRecords,
+            present,
+            absent,
+            late,
+            attendancePercentage: `${attendancePercentage}%`,
+          },
+          byStudent: studentDetails,
+          details: attendanceRecords,
+          data: attendanceRecords,
+          meta: {
+            page,
+            limit,
+            total: totalRecords,
+            totalPages: Math.ceil(totalRecords / limit),
+          },
+        };
       },
-      {} as Record<string, any>,
+      CACHE_TTL.DASHBOARD_SECONDS,
     );
-
-    const studentDetails = Object.values(studentStats).map((stat: any) => ({
-      ...stat,
-      attendancePercentage:
-        stat.total > 0
-          ? ((stat.present / stat.total) * 100).toFixed(2)
-          : '0.00',
-    }));
-
-    return {
-      summary: {
-        totalRecords,
-        present,
-        absent,
-        late,
-        attendancePercentage: `${attendancePercentage}%`,
-      },
-      byStudent: studentDetails,
-      details: attendanceRecords,
-    };
   }
 
   /**
@@ -231,6 +274,7 @@ export class ReportsService {
     currentUser: { userId: string; role: Role; schoolId?: string },
   ) {
     const { studentId, classId, status, startDate, endDate } = feesReportDto;
+    const { page, limit, skip } = normalizePagination(feesReportDto, 50);
 
     // Build where clause based on role
     const where: any = {};
@@ -241,6 +285,7 @@ export class ReportsService {
         where: {
           userId: currentUser.userId,
         },
+        select: { id: true },
       });
 
       if (!student) {
@@ -254,8 +299,9 @@ export class ReportsService {
         where: {
           userId: currentUser.userId,
         },
-        include: {
-          students: true,
+        select: {
+          id: true,
+          students: { select: { id: true } },
         },
       });
 
@@ -277,7 +323,10 @@ export class ReportsService {
             pendingAmount: '0.00',
             overdueAmount: '0.00',
           },
+          byStudent: [],
           details: [],
+          data: [],
+          meta: { page, limit, total: 0, totalPages: 0 },
         };
       }
 
@@ -330,117 +379,161 @@ export class ReportsService {
       }
     }
 
-    // Get all fees
-    const fees = await this.prisma.fee.findMany({
-      where,
-      include: {
-        student: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
+    const cacheKey = `reports:fees:${currentUser.userId}:${currentUser.schoolId || 'global'}:${JSON.stringify({ studentId, classId, status, startDate, endDate, page, limit })}`;
+
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const todayStart = new Date();
+        todayStart.setHours(0, 0, 0, 0);
+
+        const [fees, paidAgg, pendingAgg, overdueAgg] = await Promise.all([
+          this.prisma.fee.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              amount: true,
+              status: true,
+              dueDate: true,
+              studentId: true,
+              createdAt: true,
+              updatedAt: true,
+              student: {
+                select: {
+                  id: true,
+                  rollNumber: true,
+                  user: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                    },
+                  },
+                  class: {
+                    select: {
+                      id: true,
+                      name: true,
+                    },
+                  },
+                },
               },
             },
-            class: {
-              select: {
-                id: true,
-                name: true,
-              },
+            orderBy: { dueDate: 'asc' },
+          }),
+          this.prisma.fee.aggregate({
+            where: { AND: [where, { status: FeeStatus.PAID }] },
+            _count: { _all: true },
+            _sum: { amount: true },
+          }),
+          this.prisma.fee.aggregate({
+            where: {
+              AND: [where, { status: FeeStatus.PENDING, dueDate: { gte: todayStart } }],
             },
+            _count: { _all: true },
+            _sum: { amount: true },
+          }),
+          this.prisma.fee.aggregate({
+            where: {
+              AND: [
+                where,
+                {
+                  OR: [
+                    { status: FeeStatus.OVERDUE },
+                    { status: FeeStatus.PENDING, dueDate: { lt: todayStart } },
+                  ],
+                },
+              ],
+            },
+            _count: { _all: true },
+            _sum: { amount: true },
+          }),
+        ]);
+
+        const feesWithStatus = fees.map((fee) => ({
+          ...fee,
+          status: this.calculateFeeStatus(fee.dueDate, fee.status),
+        }));
+
+        const paidFees = paidAgg._count._all;
+        const pendingFees = pendingAgg._count._all;
+        const overdueFees = overdueAgg._count._all;
+        const totalFees = paidFees + pendingFees + overdueFees;
+
+        const paidAmount = paidAgg._sum.amount || 0;
+        const pendingAmount = pendingAgg._sum.amount || 0;
+        const overdueAmount = overdueAgg._sum.amount || 0;
+        const totalAmount = paidAmount + pendingAmount + overdueAmount;
+
+        // Group paginated slice by student
+        const studentStats = feesWithStatus.reduce(
+          (acc, fee) => {
+            const stId = fee.studentId;
+            if (!acc[stId]) {
+              acc[stId] = {
+                student: fee.student,
+                totalFees: 0,
+                paidFees: 0,
+                pendingFees: 0,
+                overdueFees: 0,
+                totalAmount: 0,
+                paidAmount: 0,
+                pendingAmount: 0,
+                overdueAmount: 0,
+              };
+            }
+            acc[stId].totalFees++;
+            acc[stId].totalAmount += fee.amount;
+            if (fee.status === FeeStatus.PAID) {
+              acc[stId].paidFees++;
+              acc[stId].paidAmount += fee.amount;
+            }
+            if (fee.status === FeeStatus.PENDING) {
+              acc[stId].pendingFees++;
+              acc[stId].pendingAmount += fee.amount;
+            }
+            if (fee.status === FeeStatus.OVERDUE) {
+              acc[stId].overdueFees++;
+              acc[stId].overdueAmount += fee.amount;
+            }
+            return acc;
           },
-        },
+          {} as Record<string, any>,
+        );
+
+        const studentDetails = Object.values(studentStats).map((stat: any) => ({
+          ...stat,
+          totalAmount: stat.totalAmount.toFixed(2),
+          paidAmount: stat.paidAmount.toFixed(2),
+          pendingAmount: stat.pendingAmount.toFixed(2),
+          overdueAmount: stat.overdueAmount.toFixed(2),
+        }));
+
+        return {
+          summary: {
+            totalFees,
+            paidFees,
+            pendingFees,
+            overdueFees,
+            totalAmount: totalAmount.toFixed(2),
+            paidAmount: paidAmount.toFixed(2),
+            pendingAmount: pendingAmount.toFixed(2),
+            overdueAmount: overdueAmount.toFixed(2),
+          },
+          byStudent: studentDetails,
+          details: feesWithStatus,
+          data: feesWithStatus,
+          meta: {
+            page,
+            limit,
+            total: totalFees,
+            totalPages: Math.ceil(totalFees / limit),
+          },
+        };
       },
-      orderBy: { dueDate: 'asc' },
-    });
-
-    // Calculate aggregated statistics (with overdue detection)
-    const feesWithStatus = fees.map((fee) => ({
-      ...fee,
-      status: this.calculateFeeStatus(fee.dueDate, fee.status),
-    }));
-
-    const totalFees = feesWithStatus.length;
-    const paidFees = feesWithStatus.filter(
-      (f) => f.status === FeeStatus.PAID,
-    ).length;
-    const pendingFees = feesWithStatus.filter(
-      (f) => f.status === FeeStatus.PENDING,
-    ).length;
-    const overdueFees = feesWithStatus.filter(
-      (f) => f.status === FeeStatus.OVERDUE,
-    ).length;
-
-    const totalAmount = feesWithStatus.reduce((sum, f) => sum + f.amount, 0);
-    const paidAmount = feesWithStatus
-      .filter((f) => f.status === FeeStatus.PAID)
-      .reduce((sum, f) => sum + f.amount, 0);
-    const pendingAmount = feesWithStatus
-      .filter((f) => f.status === FeeStatus.PENDING)
-      .reduce((sum, f) => sum + f.amount, 0);
-    const overdueAmount = feesWithStatus
-      .filter((f) => f.status === FeeStatus.OVERDUE)
-      .reduce((sum, f) => sum + f.amount, 0);
-
-    // Group by student for detailed breakdown
-    const studentStats = feesWithStatus.reduce(
-      (acc, fee) => {
-        const studentId = fee.studentId;
-        if (!acc[studentId]) {
-          acc[studentId] = {
-            student: fee.student,
-            totalFees: 0,
-            paidFees: 0,
-            pendingFees: 0,
-            overdueFees: 0,
-            totalAmount: 0,
-            paidAmount: 0,
-            pendingAmount: 0,
-            overdueAmount: 0,
-          };
-        }
-        acc[studentId].totalFees++;
-        acc[studentId].totalAmount += fee.amount;
-        if (fee.status === FeeStatus.PAID) {
-          acc[studentId].paidFees++;
-          acc[studentId].paidAmount += fee.amount;
-        }
-        if (fee.status === FeeStatus.PENDING) {
-          acc[studentId].pendingFees++;
-          acc[studentId].pendingAmount += fee.amount;
-        }
-        if (fee.status === FeeStatus.OVERDUE) {
-          acc[studentId].overdueFees++;
-          acc[studentId].overdueAmount += fee.amount;
-        }
-        return acc;
-      },
-      {} as Record<string, any>,
+      CACHE_TTL.DASHBOARD_SECONDS,
     );
-
-    const studentDetails = Object.values(studentStats).map((stat: any) => ({
-      ...stat,
-      totalAmount: stat.totalAmount.toFixed(2),
-      paidAmount: stat.paidAmount.toFixed(2),
-      pendingAmount: stat.pendingAmount.toFixed(2),
-      overdueAmount: stat.overdueAmount.toFixed(2),
-    }));
-
-    return {
-      summary: {
-        totalFees,
-        paidFees,
-        pendingFees,
-        overdueFees,
-        totalAmount: totalAmount.toFixed(2),
-        paidAmount: paidAmount.toFixed(2),
-        pendingAmount: pendingAmount.toFixed(2),
-        overdueAmount: overdueAmount.toFixed(2),
-      },
-      byStudent: studentDetails,
-      details: feesWithStatus,
-    };
   }
 
   /**
@@ -452,6 +545,7 @@ export class ReportsService {
     currentUser: { userId: string; role: Role; schoolId?: string },
   ) {
     const { studentId, classId, examId, examType } = examsReportDto;
+    const { page, limit, skip } = normalizePagination(examsReportDto, 50);
 
     // Build where clause based on role
     const where: any = {};
@@ -462,6 +556,7 @@ export class ReportsService {
         where: {
           userId: currentUser.userId,
         },
+        select: { id: true },
       });
 
       if (!student) {
@@ -475,8 +570,9 @@ export class ReportsService {
         where: {
           userId: currentUser.userId,
         },
-        include: {
-          students: true,
+        select: {
+          id: true,
+          students: { select: { id: true } },
         },
       });
 
@@ -495,7 +591,11 @@ export class ReportsService {
             highestMarks: '0.00',
             lowestMarks: '0.00',
           },
+          byExam: [],
+          byStudent: [],
           details: [],
+          data: [],
+          meta: { page, limit, total: 0, totalPages: 0 },
         };
       }
 
@@ -543,152 +643,182 @@ export class ReportsService {
       throw new ForbiddenException('Access denied');
     }
 
-    // Get all exam results
-    const examResults = await this.prisma.examResult.findMany({
-      where,
-      include: {
-        exam: {
-          select: {
-            id: true,
-            name: true,
-            type: true,
-            date: true,
-            class: {
-              select: {
-                id: true,
-                name: true,
+    const cacheKey = `reports:exams:${currentUser.userId}:${currentUser.schoolId || 'global'}:${JSON.stringify({ studentId, classId, examId, examType, page, limit })}`;
+
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const [examResults, aggregateStats, examGroups] = await Promise.all([
+          this.prisma.examResult.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              marks: true,
+              examId: true,
+              studentId: true,
+              exam: {
+                select: {
+                  id: true,
+                  name: true,
+                  type: true,
+                  date: true,
+                  class: {
+                    select: {
+                      id: true,
+                      name: true,
+                    },
+                  },
+                },
+              },
+              student: {
+                select: {
+                  id: true,
+                  rollNumber: true,
+                  user: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                    },
+                  },
+                  class: {
+                    select: {
+                      id: true,
+                      name: true,
+                    },
+                  },
+                },
               },
             },
+            orderBy: {
+              exam: {
+                date: 'desc',
+              },
+            },
+          }),
+          this.prisma.examResult.aggregate({
+            where,
+            _count: { _all: true },
+            _avg: { marks: true },
+            _max: { marks: true },
+            _min: { marks: true },
+          }),
+          this.prisma.examResult.groupBy({
+            by: ['examId'],
+            where,
+          }),
+        ]);
+
+        const totalResults = aggregateStats._count._all;
+        const averageMarks =
+          totalResults > 0 ? (aggregateStats._avg.marks || 0).toFixed(2) : '0.00';
+        const highestMarks =
+          totalResults > 0 && aggregateStats._max.marks !== null
+            ? aggregateStats._max.marks.toFixed(2)
+            : '0.00';
+        const lowestMarks =
+          totalResults > 0 && aggregateStats._min.marks !== null
+            ? aggregateStats._min.marks.toFixed(2)
+            : '0.00';
+        const totalExams = examGroups.length;
+
+        // Group paginated slice by exam
+        const examStats = examResults.reduce(
+          (acc, result) => {
+            const exId = result.examId;
+            if (!acc[exId]) {
+              acc[exId] = {
+                exam: result.exam,
+                totalResults: 0,
+                totalMarks: 0,
+                highestMarks: 0,
+                lowestMarks: Infinity,
+              };
+            }
+            acc[exId].totalResults++;
+            acc[exId].totalMarks += result.marks;
+            if (result.marks > acc[exId].highestMarks) {
+              acc[exId].highestMarks = result.marks;
+            }
+            if (result.marks < acc[exId].lowestMarks) {
+              acc[exId].lowestMarks = result.marks;
+            }
+            return acc;
           },
-        },
-        student: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-              },
-            },
-            class: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
+          {} as Record<string, any>,
+        );
+
+        const examDetails = Object.values(examStats).map((stat: any) => ({
+          ...stat,
+          averageMarks:
+            stat.totalResults > 0
+              ? (stat.totalMarks / stat.totalResults).toFixed(2)
+              : '0.00',
+          highestMarks: stat.highestMarks.toFixed(2),
+          lowestMarks:
+            stat.lowestMarks === Infinity ? '0.00' : stat.lowestMarks.toFixed(2),
+        }));
+
+        // Group paginated slice by student
+        const studentStats = examResults.reduce(
+          (acc, result) => {
+            const stId = result.studentId;
+            if (!acc[stId]) {
+              acc[stId] = {
+                student: result.student,
+                totalExams: 0,
+                totalMarks: 0,
+                highestMarks: 0,
+                lowestMarks: Infinity,
+              };
+            }
+            acc[stId].totalExams++;
+            acc[stId].totalMarks += result.marks;
+            if (result.marks > acc[stId].highestMarks) {
+              acc[stId].highestMarks = result.marks;
+            }
+            if (result.marks < acc[stId].lowestMarks) {
+              acc[stId].lowestMarks = result.marks;
+            }
+            return acc;
           },
-        },
-      },
-      orderBy: {
-        exam: {
-          date: 'desc',
-        },
-      },
-    });
+          {} as Record<string, any>,
+        );
 
-    // Calculate aggregated statistics
-    const totalResults = examResults.length;
-    const totalMarks = examResults.reduce((sum, r) => sum + r.marks, 0);
-    const averageMarks =
-      totalResults > 0 ? (totalMarks / totalResults).toFixed(2) : '0.00';
-    const highestMarks =
-      totalResults > 0
-        ? Math.max(...examResults.map((r) => r.marks)).toFixed(2)
-        : '0.00';
-    const lowestMarks =
-      totalResults > 0
-        ? Math.min(...examResults.map((r) => r.marks)).toFixed(2)
-        : '0.00';
+        const studentDetails = Object.values(studentStats).map((stat: any) => ({
+          ...stat,
+          averageMarks:
+            stat.totalExams > 0
+              ? (stat.totalMarks / stat.totalExams).toFixed(2)
+              : '0.00',
+          highestMarks: stat.highestMarks.toFixed(2),
+          lowestMarks:
+            stat.lowestMarks === Infinity ? '0.00' : stat.lowestMarks.toFixed(2),
+        }));
 
-    // Get unique exams
-    const uniqueExamIds = [...new Set(examResults.map((r) => r.examId))];
-    const totalExams = uniqueExamIds.length;
-
-    // Group by exam for detailed breakdown
-    const examStats = examResults.reduce(
-      (acc, result) => {
-        const examId = result.examId;
-        if (!acc[examId]) {
-          acc[examId] = {
-            exam: result.exam,
-            totalResults: 0,
-            totalMarks: 0,
-            highestMarks: 0,
-            lowestMarks: Infinity,
-          };
-        }
-        acc[examId].totalResults++;
-        acc[examId].totalMarks += result.marks;
-        if (result.marks > acc[examId].highestMarks) {
-          acc[examId].highestMarks = result.marks;
-        }
-        if (result.marks < acc[examId].lowestMarks) {
-          acc[examId].lowestMarks = result.marks;
-        }
-        return acc;
+        return {
+          summary: {
+            totalExams,
+            totalResults,
+            averageMarks,
+            highestMarks,
+            lowestMarks,
+          },
+          byExam: examDetails,
+          byStudent: studentDetails,
+          details: examResults,
+          data: examResults,
+          meta: {
+            page,
+            limit,
+            total: totalResults,
+            totalPages: Math.ceil(totalResults / limit),
+          },
+        };
       },
-      {} as Record<string, any>,
+      CACHE_TTL.DASHBOARD_SECONDS,
     );
-
-    const examDetails = Object.values(examStats).map((stat: any) => ({
-      ...stat,
-      averageMarks:
-        stat.totalResults > 0
-          ? (stat.totalMarks / stat.totalResults).toFixed(2)
-          : '0.00',
-      highestMarks: stat.highestMarks.toFixed(2),
-      lowestMarks:
-        stat.lowestMarks === Infinity ? '0.00' : stat.lowestMarks.toFixed(2),
-    }));
-
-    // Group by student for detailed breakdown
-    const studentStats = examResults.reduce(
-      (acc, result) => {
-        const studentId = result.studentId;
-        if (!acc[studentId]) {
-          acc[studentId] = {
-            student: result.student,
-            totalExams: 0,
-            totalMarks: 0,
-            highestMarks: 0,
-            lowestMarks: Infinity,
-          };
-        }
-        acc[studentId].totalExams++;
-        acc[studentId].totalMarks += result.marks;
-        if (result.marks > acc[studentId].highestMarks) {
-          acc[studentId].highestMarks = result.marks;
-        }
-        if (result.marks < acc[studentId].lowestMarks) {
-          acc[studentId].lowestMarks = result.marks;
-        }
-        return acc;
-      },
-      {} as Record<string, any>,
-    );
-
-    const studentDetails = Object.values(studentStats).map((stat: any) => ({
-      ...stat,
-      averageMarks:
-        stat.totalExams > 0
-          ? (stat.totalMarks / stat.totalExams).toFixed(2)
-          : '0.00',
-      highestMarks: stat.highestMarks.toFixed(2),
-      lowestMarks:
-        stat.lowestMarks === Infinity ? '0.00' : stat.lowestMarks.toFixed(2),
-    }));
-
-    return {
-      summary: {
-        totalExams,
-        totalResults,
-        averageMarks,
-        highestMarks,
-        lowestMarks,
-      },
-      byExam: examDetails,
-      byStudent: studentDetails,
-      details: examResults,
-    };
   }
 }

@@ -9,7 +9,11 @@ import { CreateVehicleDto } from './dto/create-vehicle.dto';
 import { UpdateVehicleDto } from './dto/update-vehicle.dto';
 import { AssignRouteDto } from './dto/assign-route.dto';
 import { ListVehiclesDto } from './dto/list-vehicles.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import {
+  PaginationDto,
+  PaginatedResult,
+  normalizePagination,
+} from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 
 @Injectable()
@@ -32,7 +36,8 @@ export class TransportService {
     }
 
     const schoolId =
-      currentUser.schoolId || (await this.prisma.school.findFirst())?.id;
+      currentUser.schoolId ||
+      (await this.prisma.school.findFirst({ select: { id: true } }))?.id;
     if (!schoolId) {
       throw new ForbiddenException(
         'School admin must be associated with a school',
@@ -90,15 +95,16 @@ export class TransportService {
     }
 
     const schoolId =
-      currentUser.schoolId || (await this.prisma.school.findFirst())?.id;
+      currentUser.schoolId ||
+      (await this.prisma.school.findFirst({ select: { id: true } }))?.id;
     if (!schoolId) {
       throw new ForbiddenException(
         'School admin must be associated with a school',
       );
     }
 
-    const { page = 1, limit = 10, route } = listVehiclesDto;
-    const skip = (page - 1) * limit;
+    const { route } = listVehiclesDto;
+    const { page, limit, skip } = normalizePagination(listVehiclesDto, 10);
 
     const where: any = {
       schoolId,
@@ -112,7 +118,14 @@ export class TransportService {
         where,
         skip,
         take: limit,
-        include: {
+        select: {
+          id: true,
+          number: true,
+          driver: true,
+          model: true,
+          phone: true,
+          capacity: true,
+          schoolId: true,
           school: {
             select: {
               id: true,
@@ -283,6 +296,12 @@ export class TransportService {
     // Verify vehicle exists and belongs to school
     const vehicle = await this.prisma.vehicle.findUnique({
       where: { id: vehicleId },
+      select: {
+        id: true,
+        number: true,
+        driver: true,
+        schoolId: true,
+      },
     });
 
     if (!vehicle) {
@@ -301,7 +320,9 @@ export class TransportService {
         id: { in: studentIds },
         schoolId: currentUser.schoolId,
       },
-      include: {
+      select: {
+        id: true,
+        rollNumber: true,
         user: {
           select: {
             id: true,
@@ -353,6 +374,7 @@ export class TransportService {
   async getVehicleStudents(
     vehicleId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     if (currentUser.role !== Role.SCHOOL_ADMIN) {
       throw new ForbiddenException(
@@ -366,8 +388,16 @@ export class TransportService {
       );
     }
 
+    const { page, limit } = normalizePagination(paginationDto, 10);
+
     const vehicle = await this.prisma.vehicle.findUnique({
       where: { id: vehicleId },
+      select: {
+        id: true,
+        number: true,
+        driver: true,
+        schoolId: true,
+      },
     });
 
     if (!vehicle) {
@@ -425,7 +455,14 @@ export class TransportService {
         driver: vehicle.driver,
       },
       students: [],
+      data: [],
       total: 0,
+      meta: {
+        page,
+        limit,
+        total: 0,
+        totalPages: 0,
+      },
       note: 'Route model needs to be added to schema.prisma for student-vehicle assignment viewing. Structure is ready for integration.',
     };
   }

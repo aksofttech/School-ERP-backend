@@ -19,17 +19,25 @@ NODE_ENV=development
 
 # JWT Configuration
 JWT_SECRET=your-super-secret-jwt-key-change-this-in-production
-JWT_EXPIRES_IN=1d
+JWT_EXPIRES_IN=15m
 JWT_REFRESH_SECRET=your-super-secret-refresh-key-change-this-in-production
 JWT_REFRESH_EXPIRES_IN=7d
 SALT_ROUNDS=10
+DATA_ENCRYPTION_KEY=your-32-byte-aes256-encryption-secret
+ENFORCE_HTTPS=true
 
-# Redis Configuration (Optional)
+# Monitoring & Logging
+LOG_LEVEL=info
+SLOW_QUERY_THRESHOLD_MS=1000
+SENTRY_DSN=
+DATABASE_READ_URL=
+
+# Redis Configuration (Optional - recommended in production for cache & rate limiting)
 REDIS_HOST=localhost
 REDIS_PORT=6379
 REDIS_PASSWORD=
 REDIS_DB=0
-REDIS_TTL=3600
+REDIS_TTL=600
 
 # AWS Configuration (Optional)
 AWS_ACCESS_KEY_ID=

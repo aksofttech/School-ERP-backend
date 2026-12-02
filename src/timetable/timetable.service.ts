@@ -10,11 +10,16 @@ import { CreateTimetableDto } from './dto/create-timetable.dto';
 import { CreateWeeklyTimetableDto } from './dto/create-weekly-timetable.dto';
 import { UpdateTimetableDto } from './dto/update-timetable.dto';
 import { ViewTimetableDto } from './dto/view-timetable.dto';
+import { PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 import { Role, DayOfWeek } from '@prisma/client';
 
 @Injectable()
 export class TimetableService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   private async getEffectiveSchoolId(currentUser: { userId: string; role: Role; schoolId?: string }): Promise<string> {
     if (currentUser.schoolId) {
@@ -246,6 +251,8 @@ export class TimetableService {
       },
     });
 
+    await this.cache.delByPrefix('timetable:');
+
     return timetable;
   }
 
@@ -292,11 +299,50 @@ export class TimetableService {
       );
     }
 
-    // Validate and check for clashes
+    // Batch fetch subjects, teachers, and existing schedule entries (3 queries instead of 3*N)
+    const subjectIds = [...new Set(entries.map((e) => e.subjectId))];
+    const teacherIds = [...new Set(entries.map((e) => e.teacherId))];
+    const daysInPayload = [...new Set(entries.map((e) => e.day))];
+
+    const [subjectsList, teachersList, existingTeacherEntries] = await Promise.all([
+      this.prisma.subject.findMany({
+        where: { id: { in: subjectIds } },
+        select: { id: true, name: true, schoolId: true, teacherId: true },
+      }),
+      this.prisma.teacher.findMany({
+        where: { id: { in: teacherIds } },
+        select: { id: true, schoolId: true },
+      }),
+      this.prisma.timetable.findMany({
+        where: {
+          teacherId: { in: teacherIds },
+          day: { in: daysInPayload },
+        },
+        select: {
+          id: true,
+          teacherId: true,
+          day: true,
+          startTime: true,
+          endTime: true,
+          class: { select: { id: true, name: true } },
+          subject: { select: { id: true, name: true } },
+        },
+      }),
+    ]);
+
+    const subjectMap = new Map(subjectsList.map((s) => [s.id, s]));
+    const teacherMap = new Map(teachersList.map((t) => [t.id, t]));
+    const teacherScheduleMap = new Map<string, typeof existingTeacherEntries>();
+    for (const existing of existingTeacherEntries) {
+      const list = teacherScheduleMap.get(existing.teacherId) || [];
+      list.push(existing);
+      teacherScheduleMap.set(existing.teacherId, list);
+    }
+
+    // Validate and check for clashes in memory
     const clashErrors: string[] = [];
 
     for (const entry of entries) {
-      // Validate time range
       if (
         this.timeToMinutes(entry.startTime) >= this.timeToMinutes(entry.endTime)
       ) {
@@ -306,20 +352,13 @@ export class TimetableService {
         continue;
       }
 
-      // Verify subject and teacher
-      const subject = await this.prisma.subject.findUnique({
-        where: { id: entry.subjectId },
-      });
-
+      const subject = subjectMap.get(entry.subjectId);
       if (!subject || subject.schoolId !== currentUser.schoolId) {
         clashErrors.push(`Subject ${entry.subjectId} not found or invalid`);
         continue;
       }
 
-      const teacher = await this.prisma.teacher.findUnique({
-        where: { id: entry.teacherId },
-      });
-
+      const teacher = teacherMap.get(entry.teacherId);
       if (!teacher || teacher.schoolId !== currentUser.schoolId) {
         clashErrors.push(`Teacher ${entry.teacherId} not found or invalid`);
         continue;
@@ -332,18 +371,28 @@ export class TimetableService {
         continue;
       }
 
-      // Check for teacher clash
-      const clashCheck = await this.detectTeacherClash(
-        entry.teacherId,
-        entry.day,
-        entry.startTime,
-        entry.endTime,
+      const existingForTeacher = teacherScheduleMap.get(entry.teacherId) || [];
+      const conflictingEntry = existingForTeacher.find(
+        (ex) =>
+          ex.day === entry.day &&
+          this.timeSlotsOverlap(entry.startTime, entry.endTime, ex.startTime, ex.endTime),
       );
 
-      if (clashCheck.hasClash) {
+      if (conflictingEntry) {
         clashErrors.push(
-          `Teacher clash on ${entry.day} at ${entry.startTime}-${entry.endTime}: Teacher is already assigned to ${clashCheck.conflictingEntry.subject.name} in ${clashCheck.conflictingEntry.class.name}`,
+          `Teacher clash on ${entry.day} at ${entry.startTime}-${entry.endTime}: Teacher is already assigned to ${conflictingEntry.subject.name} in ${conflictingEntry.class.name}`,
         );
+      } else {
+        existingForTeacher.push({
+          id: 'pending',
+          teacherId: entry.teacherId,
+          day: entry.day,
+          startTime: entry.startTime,
+          endTime: entry.endTime,
+          class: { id: classEntity.id, name: classEntity.name },
+          subject: { id: subject.id, name: subject.name },
+        });
+        teacherScheduleMap.set(entry.teacherId, existingForTeacher);
       }
     }
 
@@ -354,21 +403,209 @@ export class TimetableService {
       });
     }
 
-    // Create all entries in transaction
-    return await this.prisma.$transaction(async (tx) => {
-      const createdEntries = await Promise.all(
-        entries.map((entry) =>
-          tx.timetable.create({
-            data: {
-              classId: entry.classId,
-              day: entry.day,
-              startTime: entry.startTime,
-              endTime: entry.endTime,
-              subjectId: entry.subjectId,
-              teacherId: entry.teacherId,
-              room: entry.room || null,
+    // Create all entries cleanly in batch transaction
+    const createdResult = await this.prisma.$transaction(async (tx) => {
+      const insertResult = await tx.timetable.createMany({
+        data: entries.map((entry) => ({
+          classId: entry.classId,
+          day: entry.day,
+          startTime: entry.startTime,
+          endTime: entry.endTime,
+          subjectId: entry.subjectId,
+          teacherId: entry.teacherId,
+          room: entry.room || null,
+        })),
+      });
+
+      return {
+        message: `Weekly timetable created with ${insertResult.count} entries`,
+        class: {
+          id: classEntity.id,
+          name: classEntity.name,
+        },
+        count: insertResult.count,
+      };
+    });
+
+    await this.cache.delByPrefix('timetable:');
+
+    return createdResult;
+  }
+
+  /**
+   * Get weekly timetable per class (paginated max 50, cached 10 min)
+   */
+  async findByClass(
+    classId: string,
+    viewTimetableDto: ViewTimetableDto,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+  ) {
+    const classEntity = await this.prisma.class.findUnique({
+      where: { id: classId },
+      select: { id: true, name: true, schoolId: true },
+    });
+
+    if (!classEntity) {
+      throw new NotFoundException(`Class with ID ${classId} not found`);
+    }
+
+    if (currentUser.role === Role.SCHOOL_ADMIN) {
+      if (
+        !currentUser.schoolId ||
+        classEntity.schoolId !== currentUser.schoolId
+      ) {
+        throw new ForbiddenException(
+          'Access denied. You can only view timetable for classes in your school',
+        );
+      }
+    } else if (
+      currentUser.schoolId &&
+      classEntity.schoolId !== currentUser.schoolId
+    ) {
+      throw new ForbiddenException(
+        'Access denied. You can only view timetable for classes in your school',
+      );
+    }
+
+    const { page, limit, skip } = normalizePagination(viewTimetableDto, 50);
+    const cacheKey = `timetable:class:${classId}:d${viewTimetableDto.day || 'all'}:p${page}:l${limit}`;
+
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const where: any = { classId };
+        if (viewTimetableDto.day) {
+          where.day = viewTimetableDto.day;
+        }
+
+        const [timetables, total] = await Promise.all([
+          this.prisma.timetable.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              day: true,
+              startTime: true,
+              endTime: true,
+              room: true,
+              classId: true,
+              subjectId: true,
+              teacherId: true,
+              subject: {
+                select: {
+                  id: true,
+                  name: true,
+                  code: true,
+                },
+              },
+              teacher: {
+                select: {
+                  id: true,
+                  user: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                    },
+                  },
+                },
+              },
             },
-            include: {
+            orderBy: [{ day: 'asc' }, { startTime: 'asc' }],
+          }),
+          this.prisma.timetable.count({ where }),
+        ]);
+
+        const groupedByDay: Record<string, any[]> = {};
+        const days = [
+          DayOfWeek.MONDAY,
+          DayOfWeek.TUESDAY,
+          DayOfWeek.WEDNESDAY,
+          DayOfWeek.THURSDAY,
+          DayOfWeek.FRIDAY,
+          DayOfWeek.SATURDAY,
+          DayOfWeek.SUNDAY,
+        ];
+
+        days.forEach((day) => {
+          groupedByDay[day] = timetables.filter((t) => t.day === day);
+        });
+
+        return {
+          class: {
+            id: classEntity.id,
+            name: classEntity.name,
+          },
+          timetable: groupedByDay,
+          entries: timetables,
+          data: timetables,
+          totalEntries: total,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        };
+      },
+      CACHE_TTL.LIST_SECONDS,
+    );
+  }
+
+  /**
+   * Get weekly timetable for a specific teacher/staff (paginated max 50, cached 10 min)
+   */
+  async findByTeacher(
+    teacherId: string,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
+  ) {
+    await this.getEffectiveSchoolId(currentUser);
+
+    const teacher = await this.prisma.teacher.findFirst({
+      where: {
+        OR: [{ id: teacherId }, { userId: teacherId }],
+      },
+      select: {
+        id: true,
+        qualification: true,
+        user: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+          },
+        },
+      },
+    });
+
+    if (!teacher) {
+      throw new NotFoundException(`Teacher with ID ${teacherId} not found`);
+    }
+
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const cacheKey = `timetable:teacher:${teacher.id}:p${page}:l${limit}`;
+
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const where = { teacherId: teacher.id };
+        const [timetables, total] = await Promise.all([
+          this.prisma.timetable.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              day: true,
+              startTime: true,
+              endTime: true,
+              room: true,
+              classId: true,
+              subjectId: true,
+              teacherId: true,
               class: {
                 select: {
                   id: true,
@@ -383,7 +620,8 @@ export class TimetableService {
                 },
               },
               teacher: {
-                include: {
+                select: {
+                  id: true,
                   user: {
                     select: {
                       id: true,
@@ -394,223 +632,58 @@ export class TimetableService {
                 },
               },
             },
+            orderBy: [{ day: 'asc' }, { startTime: 'asc' }],
           }),
-        ),
-      );
+          this.prisma.timetable.count({ where }),
+        ]);
 
-      return {
-        message: `Weekly timetable created with ${createdEntries.length} entries`,
-        class: {
-          id: classEntity.id,
-          name: classEntity.name,
-        },
-        entries: createdEntries,
-      };
-    });
+        const days = [
+          DayOfWeek.MONDAY,
+          DayOfWeek.TUESDAY,
+          DayOfWeek.WEDNESDAY,
+          DayOfWeek.THURSDAY,
+          DayOfWeek.FRIDAY,
+          DayOfWeek.SATURDAY,
+        ];
+
+        const groupedByDay: Record<string, any[]> = {};
+        days.forEach((day) => {
+          groupedByDay[day] = timetables.filter((t) => t.day === day);
+        });
+
+        return {
+          teacher: {
+            id: teacher.id,
+            name: `${teacher.user.firstName} ${teacher.user.lastName}`,
+            email: teacher.user.email,
+            qualification: teacher.qualification,
+          },
+          timetable: groupedByDay,
+          entries: timetables,
+          data: timetables,
+          totalEntries: total,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        };
+      },
+      CACHE_TTL.LIST_SECONDS,
+    );
   }
 
   /**
-   * Get weekly timetable per class
-   * Read-only for all authenticated users
-   */
-  async findByClass(
-    classId: string,
-    viewTimetableDto: ViewTimetableDto,
-    currentUser: { userId: string; role: Role; schoolId?: string },
-  ) {
-    // Verify class exists
-    const classEntity = await this.prisma.class.findUnique({
-      where: { id: classId },
-    });
-
-    if (!classEntity) {
-      throw new NotFoundException(`Class with ID ${classId} not found`);
-    }
-
-    // RBAC: SCHOOL_ADMIN can view any class in their school
-    if (currentUser.role === Role.SCHOOL_ADMIN) {
-      if (
-        !currentUser.schoolId ||
-        classEntity.schoolId !== currentUser.schoolId
-      ) {
-        throw new ForbiddenException(
-          'Access denied. You can only view timetable for classes in your school',
-        );
-      }
-    }
-    // Other roles (TEACHER, STUDENT, PARENT) can view if they belong to the school
-    else if (
-      currentUser.schoolId &&
-      classEntity.schoolId !== currentUser.schoolId
-    ) {
-      throw new ForbiddenException(
-        'Access denied. You can only view timetable for classes in your school',
-      );
-    }
-
-    const where: any = {
-      classId,
-    };
-
-    if (viewTimetableDto.day) {
-      where.day = viewTimetableDto.day;
-    }
-
-    const timetables = await this.prisma.timetable.findMany({
-      where,
-      include: {
-        subject: {
-          select: {
-            id: true,
-            name: true,
-            code: true,
-          },
-        },
-        teacher: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-              },
-            },
-          },
-        },
-      },
-      orderBy: [{ day: 'asc' }, { startTime: 'asc' }],
-    });
-
-    // Group by day for better structure
-    const groupedByDay: Record<string, any[]> = {};
-    const days = [
-      DayOfWeek.MONDAY,
-      DayOfWeek.TUESDAY,
-      DayOfWeek.WEDNESDAY,
-      DayOfWeek.THURSDAY,
-      DayOfWeek.FRIDAY,
-      DayOfWeek.SATURDAY,
-      DayOfWeek.SUNDAY,
-    ];
-
-    days.forEach((day) => {
-      groupedByDay[day] = timetables.filter((t) => t.day === day);
-    });
-
-    return {
-      class: {
-        id: classEntity.id,
-        name: classEntity.name,
-      },
-      timetable: groupedByDay,
-      totalEntries: timetables.length,
-    };
-  }
-
-  /**
-   * Get weekly timetable for a specific teacher/staff
-   */
-  async findByTeacher(
-    teacherId: string,
-    currentUser: { userId: string; role: Role; schoolId?: string },
-  ) {
-    const schoolId = await this.getEffectiveSchoolId(currentUser);
-
-    const teacher = await this.prisma.teacher.findFirst({
-      where: {
-        OR: [
-          { id: teacherId },
-          { userId: teacherId },
-        ],
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            phone: true,
-          },
-        },
-      },
-    });
-
-    if (!teacher) {
-      throw new NotFoundException(`Teacher with ID ${teacherId} not found`);
-    }
-
-    const timetables = await this.prisma.timetable.findMany({
-      where: {
-        teacherId: teacher.id,
-      },
-      include: {
-        class: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-        subject: {
-          select: {
-            id: true,
-            name: true,
-            code: true,
-          },
-        },
-        teacher: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-              },
-            },
-          },
-        },
-      },
-      orderBy: [{ day: 'asc' }, { startTime: 'asc' }],
-    });
-
-    const days = [
-      DayOfWeek.MONDAY,
-      DayOfWeek.TUESDAY,
-      DayOfWeek.WEDNESDAY,
-      DayOfWeek.THURSDAY,
-      DayOfWeek.FRIDAY,
-      DayOfWeek.SATURDAY,
-    ];
-
-    const groupedByDay: Record<string, any[]> = {};
-    days.forEach((day) => {
-      groupedByDay[day] = timetables.filter((t) => t.day === day);
-    });
-
-    return {
-      teacher: {
-        id: teacher.id,
-        name: `${teacher.user.firstName} ${teacher.user.lastName}`,
-        email: teacher.user.email,
-        qualification: teacher.qualification,
-      },
-      timetable: groupedByDay,
-      entries: timetables,
-      totalEntries: timetables.length,
-    };
-  }
-
-  /**
-   * Get all timetables
-   * Read-only for all authenticated users
+   * Get all timetables (paginated max 50 items per page)
    */
   async findAll(
     viewTimetableDto: ViewTimetableDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ) {
+    const { page, limit, skip } = normalizePagination(viewTimetableDto, 20);
     const where: any = {};
 
-    // SCHOOL_ADMIN can view all timetables in their school
     if (currentUser.role === Role.SCHOOL_ADMIN) {
       if (!currentUser.schoolId) {
         throw new ForbiddenException(
@@ -622,7 +695,6 @@ export class TimetableService {
         schoolId: currentUser.schoolId,
       };
     } else if (currentUser.schoolId) {
-      // Other roles can view timetables for their school
       where.class = {
         schoolId: currentUser.schoolId,
       };
@@ -640,48 +712,73 @@ export class TimetableService {
       where.day = viewTimetableDto.day;
     }
 
-    const timetables = await this.prisma.timetable.findMany({
-      where,
-      include: {
-        class: {
-          select: {
-            id: true,
-            name: true,
+    const [data, total] = await Promise.all([
+      this.prisma.timetable.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          day: true,
+          startTime: true,
+          endTime: true,
+          room: true,
+          classId: true,
+          subjectId: true,
+          teacherId: true,
+          class: {
+            select: {
+              id: true,
+              name: true,
+            },
           },
-        },
-        subject: {
-          select: {
-            id: true,
-            name: true,
-            code: true,
+          subject: {
+            select: {
+              id: true,
+              name: true,
+              code: true,
+            },
           },
-        },
-        teacher: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
+          teacher: {
+            select: {
+              id: true,
+              user: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                },
               },
             },
           },
         },
-      },
-      orderBy: [{ classId: 'asc' }, { day: 'asc' }, { startTime: 'asc' }],
-    });
+        orderBy: [{ classId: 'asc' }, { day: 'asc' }, { startTime: 'asc' }],
+      }),
+      this.prisma.timetable.count({ where }),
+    ]);
 
-    return timetables;
+    return {
+      data,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 
   /**
-   * Get current teacher's timetable
+   * Get current teacher's timetable (paginated max 50, cached 10 min)
    */
-  async getMyTimetable(currentUser: {
-    userId: string;
-    role: Role;
-    schoolId?: string;
-  }) {
+  async getMyTimetable(
+    currentUser: {
+      userId: string;
+      role: Role;
+      schoolId?: string;
+    },
+    paginationDto?: PaginationDto,
+  ) {
     if (currentUser.role !== Role.TEACHER) {
       throw new ForbiddenException(
         'Only teachers can access their own timetable',
@@ -692,12 +789,12 @@ export class TimetableService {
       throw new ForbiddenException('Teacher must be associated with a school');
     }
 
-    // Find teacher profile
     const teacher = await this.prisma.teacher.findFirst({
       where: {
         userId: currentUser.userId,
         schoolId: currentUser.schoolId,
       },
+      select: { id: true },
     });
 
     if (!teacher) {
@@ -709,67 +806,97 @@ export class TimetableService {
             'Teacher',
         },
         timetable: {},
+        entries: [],
+        data: [],
         totalEntries: 0,
+        meta: { page: 1, limit: 50, total: 0, totalPages: 0 },
         message: 'Teacher profile not found. Please contact administration.',
       };
     }
 
-    const timetables = await this.prisma.timetable.findMany({
-      where: {
-        teacherId: teacher.id,
-      },
-      include: {
-        class: {
-          select: {
-            id: true,
-            name: true,
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const cacheKey = `timetable:my:${teacher.id}:p${page}:l${limit}`;
+
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const where = { teacherId: teacher.id };
+        const [timetables, total] = await Promise.all([
+          this.prisma.timetable.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              day: true,
+              startTime: true,
+              endTime: true,
+              room: true,
+              classId: true,
+              subjectId: true,
+              teacherId: true,
+              class: {
+                select: {
+                  id: true,
+                  name: true,
+                },
+              },
+              subject: {
+                select: {
+                  id: true,
+                  name: true,
+                  code: true,
+                },
+              },
+            },
+            orderBy: [{ day: 'asc' }, { startTime: 'asc' }],
+          }),
+          this.prisma.timetable.count({ where }),
+        ]);
+
+        const groupedByDay: Record<string, any[]> = {};
+        const days = [
+          DayOfWeek.MONDAY,
+          DayOfWeek.TUESDAY,
+          DayOfWeek.WEDNESDAY,
+          DayOfWeek.THURSDAY,
+          DayOfWeek.FRIDAY,
+          DayOfWeek.SATURDAY,
+          DayOfWeek.SUNDAY,
+        ];
+
+        days.forEach((day) => {
+          groupedByDay[day] = timetables
+            .filter((t) => t.day === day)
+            .map((entry) => ({
+              ...entry,
+              className: entry.class?.name,
+              subjectName: entry.subject?.name,
+              room: entry.room || 'Room 102',
+            }));
+        });
+
+        return {
+          teacher: {
+            id: teacher.id,
+            name:
+              `${currentUser['firstName'] || ''} ${currentUser['lastName'] || ''}`.trim() ||
+              'Teacher',
           },
-        },
-        subject: {
-          select: {
-            id: true,
-            name: true,
-            code: true,
+          timetable: groupedByDay,
+          entries: timetables,
+          data: timetables,
+          totalEntries: total,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
           },
-        },
+        };
       },
-      orderBy: [{ day: 'asc' }, { startTime: 'asc' }],
-    });
-
-    // Group by day for better structure
-    const groupedByDay: Record<string, any[]> = {};
-    const days = [
-      DayOfWeek.MONDAY,
-      DayOfWeek.TUESDAY,
-      DayOfWeek.WEDNESDAY,
-      DayOfWeek.THURSDAY,
-      DayOfWeek.FRIDAY,
-      DayOfWeek.SATURDAY,
-      DayOfWeek.SUNDAY,
-    ];
-
-    days.forEach((day) => {
-      groupedByDay[day] = timetables
-        .filter((t) => t.day === day)
-        .map((entry) => ({
-          ...entry,
-          className: entry.class?.name,
-          subjectName: entry.subject?.name,
-          room: entry.room || 'Room 102',
-        }));
-    });
-
-    return {
-      teacher: {
-        id: teacher.id,
-        name:
-          `${currentUser['firstName'] || ''} ${currentUser['lastName'] || ''}`.trim() ||
-          'Teacher',
-      },
-      timetable: groupedByDay,
-      entries: timetables,
-      totalEntries: timetables.length,
-    };
+      CACHE_TTL.LIST_SECONDS,
+    );
   }
 
   /**
@@ -833,6 +960,8 @@ export class TimetableService {
         'Access denied. You can only view timetable for classes in your school',
       );
     }
+
+    await this.cache.delByPrefix('timetable:');
 
     return timetable;
   }
@@ -970,6 +1099,8 @@ export class TimetableService {
       },
     });
 
+    await this.cache.delByPrefix('timetable:');
+
     return updatedTimetable;
   }
 
@@ -1012,6 +1143,8 @@ export class TimetableService {
     await this.prisma.timetable.delete({
       where: { id },
     });
+
+    await this.cache.delByPrefix('timetable:');
 
     return {
       message: 'Timetable entry deleted successfully',

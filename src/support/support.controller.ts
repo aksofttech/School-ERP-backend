@@ -11,8 +11,9 @@ import {
 import { SupportService } from './support.service';
 import { CreateTicketDto } from './dto/create-ticket.dto';
 import { UpdateTicketDto } from './dto/update-ticket.dto';
-import { AddMessageDto } from './dto/add-message.dto';
+import { AddMessageDto, AddTicketMessageDto } from './dto/add-message.dto';
 import { ListTicketsDto } from './dto/list-tickets.dto';
+import { SubmitFeedbackDto } from './dto/submit-feedback.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -60,7 +61,7 @@ export class SupportController {
   @Post('tickets/:id/messages')
   addMessage(
     @Param('id') ticketId: string,
-    @Body() addMessageDto: Omit<AddMessageDto, 'ticketId'>,
+    @Body() addMessageDto: AddTicketMessageDto,
     @CurrentUser() user: any,
   ) {
     return this.supportService.addMessage(
@@ -81,6 +82,25 @@ export class SupportController {
     @CurrentUser() user: any,
   ) {
     return this.supportService.updateTicket(id, updateTicketDto, {
+      userId: user.userId,
+      role: user.role,
+      schoolId: user.schoolId,
+    });
+  }
+
+  @Post('feedback')
+  @Roles(
+    Role.SUPER_ADMIN,
+    Role.SCHOOL_ADMIN,
+    Role.TEACHER,
+    Role.PARENT,
+    Role.STUDENT,
+  )
+  submitFeedback(
+    @Body() submitFeedbackDto: SubmitFeedbackDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.supportService.submitFeedback(submitFeedbackDto, {
       userId: user.userId,
       role: user.role,
       schoolId: user.schoolId,

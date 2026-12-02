@@ -1,8 +1,9 @@
 import { IsOptional, IsUUID, IsEnum } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ExamType } from '@prisma/client';
+import { PaginationDto } from '../../common/utils/pagination.dto';
 
-export class ExamsReportDto {
+export class ExamsReportDto extends PaginationDto {
   @IsOptional()
   @IsUUID()
   @Type(() => String)

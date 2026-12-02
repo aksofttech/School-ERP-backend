@@ -25,55 +25,39 @@ export class AttendanceCronService {
       const today = new Date();
       today.setHours(0, 0, 0, 0);
 
-      // Get all active classes
-      const classes = await this.prisma.class.findMany({
-        include: {
-          students: true,
-        },
+      // Fetch active students across classes in one query (only needed IDs)
+      const allStudents = await this.prisma.student.findMany({
+        where: { user: { isActive: true } },
+        select: { id: true },
       });
 
+      if (allStudents.length === 0) {
+        this.logger.log('Auto-mark absent job completed. Total marked: 0');
+        return;
+      }
+
+      // Fetch all existing attendance records for today in one query
+      const existingAttendance = await this.prisma.attendance.findMany({
+        where: { date: today },
+        select: { studentId: true },
+      });
+
+      const markedSet = new Set(existingAttendance.map((a) => a.studentId));
+      const unmarkedRows = allStudents
+        .filter((s) => !markedSet.has(s.id))
+        .map((student) => ({
+          studentId: student.id,
+          date: today,
+          status: AttendanceStatus.ABSENT,
+        }));
+
       let totalMarked = 0;
-
-      for (const classEntity of classes) {
-        if (classEntity.students.length === 0) {
-          continue;
-        }
-
-        // Get students who already have attendance marked for today
-        const studentIds = classEntity.students.map((s) => s.id);
-        const existingAttendance = await this.prisma.attendance.findMany({
-          where: {
-            studentId: { in: studentIds },
-            date: today,
-          },
+      if (unmarkedRows.length > 0) {
+        const result = await this.prisma.attendance.createMany({
+          data: unmarkedRows,
+          skipDuplicates: true,
         });
-
-        const markedStudentIds = existingAttendance.map((a) => a.studentId);
-        const unmarkedStudents = classEntity.students.filter(
-          (s) => !markedStudentIds.includes(s.id),
-        );
-
-        if (unmarkedStudents.length === 0) {
-          continue;
-        }
-
-        // Mark unmarked students as ABSENT
-        const attendanceRecords = await Promise.all(
-          unmarkedStudents.map((student) =>
-            this.prisma.attendance.create({
-              data: {
-                studentId: student.id,
-                date: today,
-                status: AttendanceStatus.ABSENT,
-              },
-            }),
-          ),
-        );
-
-        totalMarked += attendanceRecords.length;
-        this.logger.log(
-          `Auto-marked ${attendanceRecords.length} student(s) as ABSENT for class ${classEntity.name}`,
-        );
+        totalMarked = result.count;
       }
 
       this.logger.log(

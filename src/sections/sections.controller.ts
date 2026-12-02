@@ -12,6 +12,7 @@ import {
 import { SectionsService } from './sections.service';
 import { CreateSectionDto } from './dto/create-section.dto';
 import { UpdateSectionDto } from './dto/update-section.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -34,12 +35,20 @@ export class SectionsController {
 
   @Get('class/:classId')
   @Roles(Role.SCHOOL_ADMIN, Role.TEACHER, Role.SUPER_ADMIN)
-  findAllByClass(@Param('classId') classId: string, @CurrentUser() user: any) {
-    return this.sectionsService.findAllByClass(classId, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  findAllByClass(
+    @Param('classId') classId: string,
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.sectionsService.findAllByClass(
+      classId,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get(':id')

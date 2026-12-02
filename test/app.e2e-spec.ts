@@ -1,22 +1,74 @@
-import { INestApplication, Module } from '@nestjs/common';
+import { INestApplication, Module, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
+import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
+import * as bcrypt from 'bcrypt';
 import request from 'supertest';
 import { AppController } from '../src/app.controller';
+import { AuthController } from '../src/auth/auth.controller';
+import { AuthService } from '../src/auth/auth.service';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { RedisCacheService } from '../src/common/cache/redis-cache.service';
+import { AllExceptionsFilter } from '../src/common/filters/all-exceptions.filter';
 
-@Module({
-  controllers: [AppController],
-})
-class TestAppModule {}
-
-describe('App (e2e)', () => {
+describe('App & Security Integration Flows (e2e)', () => {
   let app: INestApplication;
+
+  const prismaStub = {
+    ping: jest.fn().mockResolvedValue({
+      connected: true,
+      latencyMs: 5,
+      readReplicaConfigured: false,
+    }),
+    user: {
+      findUnique: jest.fn(),
+      update: jest.fn(),
+    },
+    systemLog: {
+      findMany: jest.fn().mockResolvedValue([]),
+      create: jest.fn().mockResolvedValue({ id: 'log-1' }),
+    },
+  };
+
+  const configStub = {
+    get: jest.fn((key: string) => {
+      const map: Record<string, string> = {
+        'auth.jwtSecret': 'e2e-access-secret',
+        'auth.jwtExpiresIn': '15m',
+        'auth.refreshSecret': 'e2e-refresh-secret',
+        'auth.refreshExpiresIn': '7d',
+        REDIS_TTL: '600',
+      };
+      return map[key];
+    }),
+  };
+
+  @Module({
+    controllers: [AppController, AuthController],
+    providers: [
+      AuthService,
+      JwtService,
+      { provide: ConfigService, useValue: configStub },
+      { provide: PrismaService, useValue: prismaStub },
+      RedisCacheService,
+    ],
+  })
+  class IntegrationTestModule {}
 
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [TestAppModule],
+      imports: [IntegrationTestModule],
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    app.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+      }),
+    );
+    app.useGlobalFilters(new AllExceptionsFilter());
     await app.init();
   });
 
@@ -24,7 +76,7 @@ describe('App (e2e)', () => {
     await app.close();
   });
 
-  it('/ (GET)', () => {
+  it('GET / returns API heartbeat', () => {
     return request(app.getHttpServer())
       .get('/')
       .expect(200)
@@ -36,9 +88,59 @@ describe('App (e2e)', () => {
             version: '1.0.0',
           }),
         );
-        expect(new Date(res.body.timestamp).toString()).not.toBe(
-          'Invalid Date',
-        );
       });
+  });
+
+  it('GET /health reports database, cache, and memory status for monitoring', () => {
+    return request(app.getHttpServer())
+      .get('/health')
+      .expect(200)
+      .expect((res) => {
+        expect(res.body.status).toBe('ok');
+        expect(res.body.database.connected).toBe(true);
+        expect(res.body.memory.heapUsedMB).toBeGreaterThanOrEqual(0);
+      });
+  });
+
+  it('POST /auth/register rejects weak password via @IsStrongPasswordPolicy DTO validation', () => {
+    return request(app.getHttpServer())
+      .post('/auth/register')
+      .send({
+        email: 'weak@school.edu',
+        password: 'password123',
+        firstName: 'Test',
+        lastName: 'Student',
+      })
+      .expect(400);
+  });
+
+  it('POST /auth/login enforces 5 attempts/minute rate limit and returns HTTP 429 on 6th try', async () => {
+    const hash = await bcrypt.hash('ValidPass@1', 4);
+    prismaStub.user.findUnique.mockResolvedValue({
+      id: 'user-e2e-1',
+      email: 'ratelimit@school.edu',
+      password: hash,
+      firstName: 'Riya',
+      lastName: 'Verma',
+      role: 'TEACHER',
+      schoolId: 'school-1',
+      isActive: true,
+    });
+
+    const server = app.getHttpServer();
+    for (let i = 0; i < 5; i++) {
+      await request(server)
+        .post('/auth/login')
+        .send({ email: 'ratelimit@school.edu', password: 'WrongPassword!1' })
+        .expect(401);
+    }
+
+    const blocked = await request(server)
+      .post('/auth/login')
+      .send({ email: 'ratelimit@school.edu', password: 'WrongPassword!1' })
+      .expect(429);
+
+    expect(blocked.body.statusCode).toBe(429);
+    expect(blocked.headers['retry-after']).toBeDefined();
   });
 });

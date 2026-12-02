@@ -14,6 +14,7 @@ import { CreateParentDto } from './dto/create-parent.dto';
 import { UpdateParentDto } from './dto/update-parent.dto';
 import { MapStudentsDto } from './dto/map-students.dto';
 import { ListParentsDto } from './dto/list-parents.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -46,12 +47,18 @@ export class ParentsController {
 
   @Get('my-students')
   @Roles(Role.PARENT)
-  getLinkedStudents(@CurrentUser() user: any) {
-    return this.parentsService.getLinkedStudents({
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  getLinkedStudents(
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.parentsService.getLinkedStudents(
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get(':id')
@@ -62,6 +69,55 @@ export class ParentsController {
       role: user.role,
       schoolId: user.schoolId,
     });
+  }
+
+  @Get(':id/sensitive-details')
+  @Roles(Role.SCHOOL_ADMIN, Role.PARENT)
+  getSensitiveDetails(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.parentsService.getSensitiveDetails(
+      id,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      false,
+    );
+  }
+
+  @Patch(':id/sensitive-details')
+  @Roles(Role.SCHOOL_ADMIN, Role.PARENT)
+  async updateSensitiveDetails(
+    @Param('id') id: string,
+    @Body()
+    body: {
+      aadharNumber?: string;
+      bankAccountNumber?: string;
+      bankIfsc?: string;
+      bankAccountHolder?: string;
+    },
+    @CurrentUser() user: any,
+  ) {
+    // Enforce same RBAC before updating encrypted store
+    await this.parentsService.getSensitiveDetails(
+      id,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      false,
+    );
+    await this.parentsService.saveEncryptedSensitiveDetails(id, body);
+    return this.parentsService.getSensitiveDetails(
+      id,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      false,
+    );
   }
 
   @Patch(':id')

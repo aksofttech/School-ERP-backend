@@ -13,7 +13,7 @@ import { AttendanceService } from './attendance.service';
 import { ReportsService } from '../reports/reports.service';
 import { MarkAttendanceDto } from './dto/mark-attendance.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
-import { ViewAttendanceDto } from './dto/view-attendance.dto';
+import { ViewAttendanceDto, AttendanceReportsQueryDto } from './dto/view-attendance.dto';
 import { MonthlyReportDto } from './dto/monthly-report.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
@@ -72,7 +72,7 @@ export class AttendanceController {
 
   @Get('reports')
   @Roles(Role.SCHOOL_ADMIN, Role.SUPER_ADMIN, Role.TEACHER)
-  getReports(@Query() query: any, @CurrentUser() user: any) {
+  getReports(@Query() query: AttendanceReportsQueryDto, @CurrentUser() user: any) {
     if (query?.type === 'overview') {
       return this.attendanceService.getOverview({
         userId: user.userId,

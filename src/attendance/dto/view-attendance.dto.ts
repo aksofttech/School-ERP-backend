@@ -1,4 +1,4 @@
-import { IsOptional, IsUUID, IsDateString } from 'class-validator';
+import { IsOptional, IsUUID, IsDateString, IsString } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PaginationDto } from '../../common/utils/pagination.dto';
 
@@ -20,4 +20,18 @@ export class ViewAttendanceDto extends PaginationDto {
   @IsOptional()
   @IsDateString()
   endDate?: string;
+}
+
+export class AttendanceReportsQueryDto extends ViewAttendanceDto {
+  @IsOptional()
+  @IsString()
+  type?: string;
+
+  @IsOptional()
+  @IsDateString()
+  start?: string;
+
+  @IsOptional()
+  @IsDateString()
+  end?: string;
 }

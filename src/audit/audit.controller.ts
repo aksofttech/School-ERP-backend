@@ -1,6 +1,6 @@
 import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
 import { AuditService } from './audit.service';
-import { ListAuditLogsDto } from './dto/list-audit-logs.dto';
+import { ListAuditLogsDto, AuditStatsQueryDto } from './dto/list-audit-logs.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -27,8 +27,7 @@ export class AuditController {
   @Get('statistics')
   @Roles(Role.SUPER_ADMIN)
   getActivityStatistics(
-    @Query('startDate') startDate: string,
-    @Query('endDate') endDate: string,
+    @Query() query: AuditStatsQueryDto,
     @CurrentUser() user: any,
   ) {
     return this.auditService.getActivityStatistics(
@@ -37,8 +36,8 @@ export class AuditController {
         role: user.role,
         schoolId: user.schoolId,
       },
-      startDate,
-      endDate,
+      query.startDate,
+      query.endDate,
     );
   }
 

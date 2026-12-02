@@ -7,6 +7,8 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateExamDto } from './dto/create-exam.dto';
 import { UpdateExamDto } from './dto/update-exam.dto';
+import { ListExamsDto } from './dto/list-exams.dto';
+import { PaginatedResult, normalizePagination } from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 
 @Injectable()
@@ -60,6 +62,14 @@ export class ExamsService {
     const { name, type, date, classId, totalMarks, passingMarks } =
       createExamDto;
 
+    if (Number(passingMarks) > Number(totalMarks)) {
+      throw new BadRequestException('Passing marks cannot exceed total marks');
+    }
+    const examDate = new Date(date);
+    if (Number.isNaN(examDate.getTime())) {
+      throw new BadRequestException('Invalid exam date');
+    }
+
     // Verify class exists and belongs to school
     const classEntity = await this.prisma.class.findUnique({
       where: { id: classId },
@@ -110,8 +120,15 @@ export class ExamsService {
    */
   async findAll(
     currentUser: { userId: string; role: Role; schoolId?: string },
-    classId?: string,
-  ) {
+    classIdOrQuery?: string | ListExamsDto,
+  ): Promise<PaginatedResult<any>> {
+    const queryObj: ListExamsDto =
+      typeof classIdOrQuery === 'string'
+        ? { classId: classIdOrQuery }
+        : classIdOrQuery || {};
+    const { classId } = queryObj;
+    const { page, limit, skip } = normalizePagination(queryObj, 20);
+
     const where: any = {};
 
     if (
@@ -134,6 +151,7 @@ export class ExamsService {
         where: {
           userId: currentUser.userId,
         },
+        select: { classId: true },
       });
 
       if (!student) {
@@ -147,8 +165,8 @@ export class ExamsService {
         where: {
           userId: currentUser.userId,
         },
-        include: {
-          students: true,
+        select: {
+          students: { select: { classId: true } },
         },
       });
 
@@ -157,7 +175,10 @@ export class ExamsService {
       }
 
       if (parent.students.length === 0) {
-        return [];
+        return {
+          data: [],
+          meta: { page, limit, total: 0, totalPages: 0 },
+        };
       }
 
       const classIds = [...new Set(parent.students.map((s) => s.classId))];
@@ -168,25 +189,46 @@ export class ExamsService {
       );
     }
 
-    const exams = await this.prisma.exam.findMany({
-      where,
-      include: {
-        class: {
-          select: {
-            id: true,
-            name: true,
+    const [exams, total] = await Promise.all([
+      this.prisma.exam.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          name: true,
+          type: true,
+          date: true,
+          totalMarks: true,
+          passingMarks: true,
+          classId: true,
+          createdAt: true,
+          class: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+          _count: {
+            select: {
+              results: true,
+            },
           },
         },
-        _count: {
-          select: {
-            results: true,
-          },
-        },
-      },
-      orderBy: { date: 'desc' },
-    });
+        orderBy: { date: 'desc' },
+      }),
+      this.prisma.exam.count({ where }),
+    ]);
 
-    return exams;
+    return {
+      data: exams,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 
   /**
@@ -318,6 +360,26 @@ export class ExamsService {
       throw new ForbiddenException(
         'Access denied. You can only update exams for classes in your school',
       );
+    }
+
+    const nextTotalMarks =
+      updateExamDto.totalMarks !== undefined
+        ? Number(updateExamDto.totalMarks)
+        : exam.totalMarks;
+    const nextPassingMarks =
+      updateExamDto.passingMarks !== undefined
+        ? Number(updateExamDto.passingMarks)
+        : exam.passingMarks;
+
+    if (nextPassingMarks > nextTotalMarks) {
+      throw new BadRequestException('Passing marks cannot exceed total marks');
+    }
+
+    if (updateExamDto.date) {
+      const parsedDate = new Date(updateExamDto.date);
+      if (Number.isNaN(parsedDate.getTime())) {
+        throw new BadRequestException('Invalid exam date');
+      }
     }
 
     const updatedExam = await this.prisma.exam.update({

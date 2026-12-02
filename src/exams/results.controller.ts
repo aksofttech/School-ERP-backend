@@ -1,6 +1,8 @@
 import { Controller, Get, Post, Param, Query, UseGuards } from '@nestjs/common';
 import { ResultsService } from './results.service';
 import { ViewResultsDto } from './dto/view-results.dto';
+import { ListStudentResultsDto } from './dto/list-student-results.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -25,23 +27,36 @@ export class ResultsController {
   @Roles(Role.SCHOOL_ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT)
   getStudentResults(
     @Param('studentId') studentId: string,
+    @Query() paginationDto: ListStudentResultsDto,
     @CurrentUser() user: any,
   ) {
-    return this.resultsService.getStudentResults(studentId, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+    return this.resultsService.getStudentResults(
+      studentId,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get('exam/:examId')
   @Roles(Role.SCHOOL_ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT)
-  getExamResults(@Param('examId') examId: string, @CurrentUser() user: any) {
-    return this.resultsService.getExamResults(examId, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  getExamResults(
+    @Param('examId') examId: string,
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.resultsService.getExamResults(
+      examId,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get('class/:classId')

@@ -14,6 +14,7 @@ import { CreateTimetableDto } from './dto/create-timetable.dto';
 import { CreateWeeklyTimetableDto } from './dto/create-weekly-timetable.dto';
 import { UpdateTimetableDto } from './dto/update-timetable.dto';
 import { ViewTimetableDto } from './dto/view-timetable.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -64,12 +65,18 @@ export class TimetableController {
 
   @Get('my-timetable')
   @Roles(Role.TEACHER)
-  getMyTimetable(@CurrentUser() user: any) {
-    return this.timetableService.getMyTimetable({
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  getMyTimetable(
+    @Query() paginationDto: PaginationDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.timetableService.getMyTimetable(
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get('class/:classId')
@@ -88,13 +95,18 @@ export class TimetableController {
   @Get('teacher/:teacherId')
   findByTeacher(
     @Param('teacherId') teacherId: string,
+    @Query() paginationDto: PaginationDto,
     @CurrentUser() user: any,
   ) {
-    return this.timetableService.findByTeacher(teacherId, {
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+    return this.timetableService.findByTeacher(
+      teacherId,
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get(':id')

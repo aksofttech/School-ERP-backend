@@ -13,6 +13,7 @@ import {
 import { AnnouncementsService } from './announcements.service';
 import { CreateAnnouncementDto } from './dto/create-announcement.dto';
 import { UpdateAnnouncementDto } from './dto/update-announcement.dto';
+import { ListAnnouncementsDto } from './dto/list-announcements.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { Role } from '@prisma/client';
@@ -29,15 +30,18 @@ export class AnnouncementsController {
   }
 
   @Get()
-  findAll(
-    @Query('classId') classId?: string,
-    @Query('allSchool') allSchool?: string,
-  ) {
+  findAll(@Query() listAnnouncementsDto: ListAnnouncementsDto) {
     const isAllSchool =
-      allSchool === 'true' ? true : allSchool === 'false' ? false : undefined;
+      listAnnouncementsDto.allSchool === 'true'
+        ? true
+        : listAnnouncementsDto.allSchool === 'false'
+          ? false
+          : undefined;
     return this.announcementsService.findAll({
-      classId,
+      classId: listAnnouncementsDto.classId,
       allSchool: isAllSchool,
+      page: listAnnouncementsDto.page,
+      limit: listAnnouncementsDto.limit,
     });
   }
 

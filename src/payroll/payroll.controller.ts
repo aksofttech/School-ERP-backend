@@ -6,7 +6,9 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { PayrollService, DisburseSalaryDto, ListPayrollParams } from './payroll.service';
+import { PayrollService, DisburseSalaryDto } from './payroll.service';
+import { ListPayrollDto } from './dto/list-payroll.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -21,17 +23,18 @@ export class PayrollController {
   @Roles(Role.SCHOOL_ADMIN, Role.SUPER_ADMIN)
   async getDashboard(
     @CurrentUser() user: any,
-    @Query('month') month?: string,
-    @Query('status') status?: string,
-    @Query('search') search?: string,
+    @Query() listPayrollDto: ListPayrollDto,
   ) {
-    return this.payrollService.getPayrollDashboard(user, { month, status, search });
+    return this.payrollService.getPayrollDashboard(user, listPayrollDto);
   }
 
   @Get('staff')
   @Roles(Role.SCHOOL_ADMIN, Role.SUPER_ADMIN)
-  async getStaffList(@CurrentUser() user: any) {
-    return this.payrollService.getStaffList(user);
+  async getStaffList(
+    @CurrentUser() user: any,
+    @Query() paginationDto: PaginationDto,
+  ) {
+    return this.payrollService.getStaffList(user, paginationDto);
   }
 
   @Post('disburse')

@@ -10,12 +10,16 @@ import { MarkAttendanceDto } from './dto/mark-attendance.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
 import { ViewAttendanceDto } from './dto/view-attendance.dto';
 import { MonthlyReportDto } from './dto/monthly-report.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { PaginatedResult, normalizePagination } from '../common/utils/pagination.dto';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 import { Role, AttendanceStatus } from '@prisma/client';
 
 @Injectable()
 export class AttendanceService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   /**
    * Mark daily attendance per class
@@ -40,6 +44,7 @@ export class AttendanceService {
       where: {
         userId: currentUser.userId,
       },
+      select: { id: true },
     });
 
     if (!teacher) {
@@ -49,9 +54,7 @@ export class AttendanceService {
     // Verify class exists and belongs to school
     const classEntity = await this.prisma.class.findUnique({
       where: { id: classId },
-      include: {
-        students: true,
-      },
+      select: { id: true, name: true, schoolId: true },
     });
 
     if (!classEntity) {
@@ -74,6 +77,7 @@ export class AttendanceService {
         id: { in: studentIds },
         classId,
       },
+      select: { id: true },
     });
 
     if (classStudents.length !== studentIds.length) {
@@ -82,45 +86,64 @@ export class AttendanceService {
       );
     }
 
-    // Create or update attendance records in transaction
-    return await this.prisma.$transaction(async (tx) => {
-      const results = await Promise.all(
-        students.map(async (student) => {
-          // Check if record exists
-          const existing = await tx.attendance.findFirst({
-            where: {
-              studentId: student.studentId,
-              date: attendanceDate,
-            },
-          });
+    // Batch check existing attendance + upsert without N+1 queries inside transaction
+    const syncResult = await this.prisma.$transaction(async (tx) => {
+      const existingRecords = await tx.attendance.findMany({
+        where: {
+          studentId: { in: studentIds },
+          date: attendanceDate,
+        },
+        select: { id: true, studentId: true },
+      });
 
-          if (existing) {
-            return tx.attendance.update({
-              where: { id: existing.id },
+      const existingMap = new Map(existingRecords.map((r) => [r.studentId, r.id]));
+      const toCreate: { studentId: string; date: Date; status: AttendanceStatus }[] = [];
+      const updateOps: Promise<any>[] = [];
+
+      for (const student of students) {
+        const existingId = existingMap.get(student.studentId);
+        if (existingId) {
+          updateOps.push(
+            tx.attendance.update({
+              where: { id: existingId },
               data: { status: student.status },
-            });
-          } else {
-            return tx.attendance.create({
-              data: {
-                studentId: student.studentId,
-                date: attendanceDate,
-                status: student.status,
-              },
-            });
-          }
-        }),
-      );
+              select: { id: true, studentId: true, status: true, date: true },
+            }),
+          );
+        } else {
+          toCreate.push({
+            studentId: student.studentId,
+            date: attendanceDate,
+            status: student.status,
+          });
+        }
+      }
+
+      if (toCreate.length > 0) {
+        await tx.attendance.createMany({ data: toCreate });
+      }
+      if (updateOps.length > 0) {
+        await Promise.all(updateOps);
+      }
 
       return {
-        message: `Attendance synchronized for ${results.length} student(s)`,
+        message: `Attendance synchronized for ${students.length} student(s)`,
         date: attendanceDate,
         class: {
           id: classEntity.id,
           name: classEntity.name,
         },
-        records: results,
+        createdCount: toCreate.length,
+        updatedCount: updateOps.length,
       };
     });
+
+    await Promise.all([
+      this.cache.del(`attendance:overview:${currentUser.schoolId}`),
+      this.cache.delByPrefix(`dashboard:`),
+    ]);
+
+    return syncResult;
   }
 
   /**
@@ -190,14 +213,12 @@ export class AttendanceService {
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
     const {
-      page = 1,
-      limit = 10,
       studentId,
       classId,
       startDate,
       endDate,
     } = viewAttendanceDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(viewAttendanceDto, 10);
 
     const where: any = {};
 
@@ -621,7 +642,7 @@ export class AttendanceService {
     let schoolId = currentUser.schoolId;
 
     if (!schoolId) {
-      const firstSchool = await this.prisma.school.findFirst();
+      const firstSchool = await this.prisma.school.findFirst({ select: { id: true } });
       if (!firstSchool) {
         return {
           overview: {
@@ -640,180 +661,186 @@ export class AttendanceService {
       schoolId = firstSchool.id;
     }
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
+    return this.cache.getOrSet(
+      `attendance:overview:${schoolId}`,
+      async () => {
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        const tomorrow = new Date(today);
+        tomorrow.setDate(tomorrow.getDate() + 1);
 
-    // 1. Total counts
-    const [totalStudents, totalTeachers, totalClasses] = await Promise.all([
-      this.prisma.student.count({
-        where: { schoolId, user: { isActive: true } },
-      }),
-      this.prisma.teacher.count({
-        where: { schoolId, user: { isActive: true } },
-      }),
-      this.prisma.class.count({
-        where: { schoolId },
-      }),
-    ]);
+        const startDate = new Date();
+        startDate.setDate(startDate.getDate() - 6);
+        startDate.setHours(0, 0, 0, 0);
 
-    // 2. Today's attendance
-    const todayAttendance = await this.prisma.attendance.findMany({
-      where: {
-        date: { gte: today, lt: tomorrow },
-        student: { schoolId },
-      },
-      include: {
-        student: {
-          include: {
-            user: { select: { firstName: true, lastName: true } },
-            class: { select: { name: true } },
-            section: { select: { name: true } },
+        const [
+          totalStudents,
+          totalTeachers,
+          totalClasses,
+          todayAttendance,
+          weekAttendance,
+          classes,
+          recentRecords,
+        ] = await Promise.all([
+          this.prisma.student.count({
+            where: { schoolId, user: { isActive: true } },
+          }),
+          this.prisma.teacher.count({
+            where: { schoolId, user: { isActive: true } },
+          }),
+          this.prisma.class.count({
+            where: { schoolId },
+          }),
+          this.prisma.attendance.findMany({
+            where: {
+              date: { gte: today, lt: tomorrow },
+              student: { schoolId },
+            },
+            select: {
+              status: true,
+              student: {
+                select: { classId: true },
+              },
+            },
+          }),
+          this.prisma.attendance.findMany({
+            where: {
+              date: { gte: startDate, lt: tomorrow },
+              student: { schoolId },
+            },
+            select: {
+              date: true,
+              status: true,
+            },
+          }),
+          this.prisma.class.findMany({
+            where: { schoolId },
+            select: {
+              id: true,
+              name: true,
+              _count: {
+                select: { students: true },
+              },
+            },
+            orderBy: { name: 'asc' },
+          }),
+          this.prisma.attendance.findMany({
+            where: {
+              student: { schoolId },
+            },
+            orderBy: { date: 'desc' },
+            take: 10,
+            select: {
+              id: true,
+              date: true,
+              status: true,
+              student: {
+                select: {
+                  rollNumber: true,
+                  user: { select: { firstName: true, lastName: true } },
+                  class: { select: { name: true } },
+                  section: { select: { name: true } },
+                },
+              },
+            },
+          }),
+        ]);
+
+        const totalTodayRecords = todayAttendance.length;
+        const todayPresent = todayAttendance.filter(
+          (a) => a.status === AttendanceStatus.PRESENT,
+        ).length;
+        const todayAbsent = todayAttendance.filter(
+          (a) => a.status === AttendanceStatus.ABSENT,
+        ).length;
+
+        const studentPresence =
+          totalTodayRecords > 0
+            ? Math.round((todayPresent / totalTodayRecords) * 100)
+            : totalStudents > 0
+            ? 100
+            : 0;
+
+        const staffPresence = totalTeachers > 0 ? 100 : 0;
+        const absences = todayAbsent;
+
+        const weeklyTrend = [];
+        for (let i = 6; i >= 0; i--) {
+          const d = new Date();
+          d.setDate(d.getDate() - i);
+          d.setHours(0, 0, 0, 0);
+
+          const nextD = new Date(d);
+          nextD.setDate(nextD.getDate() + 1);
+
+          const dayRecords = weekAttendance.filter(
+            (a) => a.date >= d && a.date < nextD,
+          );
+          const total = dayRecords.length;
+          const present = dayRecords.filter(
+            (a) => a.status === AttendanceStatus.PRESENT,
+          ).length;
+          const percentage = total > 0 ? Math.round((present / total) * 100) : 0;
+
+          weeklyTrend.push({
+            day: d.toLocaleDateString('en-US', { weekday: 'short' }).toUpperCase(),
+            date: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+            percentage,
+            present,
+            absent: total - present,
+            total,
+            isToday: i === 0,
+            isWeekend: d.getDay() === 0,
+          });
+        }
+
+        const classPresentCount = new Map<string, number>();
+        for (const rec of todayAttendance) {
+          if (rec.status === AttendanceStatus.PRESENT && rec.student?.classId) {
+            const cId = rec.student.classId;
+            classPresentCount.set(cId, (classPresentCount.get(cId) || 0) + 1);
+          }
+        }
+
+        const classBreakdown = classes
+          .filter((cls) => cls._count.students > 0)
+          .map((cls) => {
+            const clsTotal = cls._count.students;
+            const clsPresent = classPresentCount.get(cls.id) || 0;
+            return {
+              classId: cls.id,
+              className: cls.name,
+              totalStudents: clsTotal,
+              presentCount: clsPresent,
+              absentCount: Math.max(0, clsTotal - clsPresent),
+              percentage: Math.round((clsPresent / clsTotal) * 100),
+            };
+          });
+
+        return {
+          overview: {
+            studentPresence,
+            staffPresence,
+            absences,
+            totalStudents,
+            totalTeachers,
+            totalClasses,
+            todayPresent,
+            todayAbsent,
           },
-        },
+          weeklyTrend,
+          classBreakdown,
+          recentRecords: recentRecords.map((r) => ({
+            id: r.id,
+            studentName: `${r.student.user.firstName} ${r.student.user.lastName}`,
+            rollNumber: r.student.rollNumber,
+            className: `${r.student.class?.name || ''} ${r.student.section?.name ? '-' + r.student.section.name : ''}`.trim(),
+            status: r.status,
+            date: r.date,
+          })),
+        };
       },
-    });
-
-    const totalTodayRecords = todayAttendance.length;
-    const todayPresent = todayAttendance.filter(
-      (a) => a.status === AttendanceStatus.PRESENT,
-    ).length;
-    const todayAbsent = todayAttendance.filter(
-      (a) => a.status === AttendanceStatus.ABSENT,
-    ).length;
-
-    const studentPresence =
-      totalTodayRecords > 0
-        ? Math.round((todayPresent / totalTodayRecords) * 100)
-        : totalStudents > 0
-        ? 100
-        : 0;
-
-    const staffPresence = totalTeachers > 0 ? 100 : 0;
-    const absences = todayAbsent;
-
-    // 3. Last 7 Days Weekly Trend
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - 6);
-    startDate.setHours(0, 0, 0, 0);
-
-    const weekAttendance = await this.prisma.attendance.findMany({
-      where: {
-        date: { gte: startDate, lt: tomorrow },
-        student: { schoolId },
-      },
-      select: {
-        date: true,
-        status: true,
-      },
-    });
-
-    const weeklyTrend = [];
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      d.setHours(0, 0, 0, 0);
-
-      const nextD = new Date(d);
-      nextD.setDate(nextD.getDate() + 1);
-
-      const dayRecords = weekAttendance.filter(
-        (a) => a.date >= d && a.date < nextD,
-      );
-      const total = dayRecords.length;
-      const present = dayRecords.filter(
-        (a) => a.status === AttendanceStatus.PRESENT,
-      ).length;
-      const percentage = total > 0 ? Math.round((present / total) * 100) : 0;
-
-      weeklyTrend.push({
-        day: d.toLocaleDateString('en-US', { weekday: 'short' }).toUpperCase(),
-        date: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-        percentage,
-        present,
-        absent: total - present,
-        total,
-        isToday: i === 0,
-        isWeekend: d.getDay() === 0,
-      });
-    }
-
-    // 4. Class-wise attendance breakdown
-    const classes = await this.prisma.class.findMany({
-      where: { schoolId },
-      include: {
-        students: {
-          select: { id: true },
-        },
-      },
-      orderBy: { name: 'asc' },
-    });
-
-    const classBreakdown = [];
-    for (const cls of classes) {
-      if (cls.students.length === 0) continue;
-      const studentIds = cls.students.map((s) => s.id);
-
-      const clsTodayRecords = todayAttendance.filter((a) =>
-        studentIds.includes(a.studentId),
-      );
-      const clsPresent = clsTodayRecords.filter(
-        (a) => a.status === AttendanceStatus.PRESENT,
-      ).length;
-      const clsTotal = cls.students.length;
-      const percentage =
-        clsTotal > 0 ? Math.round((clsPresent / clsTotal) * 100) : 100;
-
-      classBreakdown.push({
-        classId: cls.id,
-        className: cls.name,
-        totalStudents: clsTotal,
-        presentCount: clsPresent,
-        absentCount: clsTotal - clsPresent,
-        percentage,
-      });
-    }
-
-    // 5. Recent attendance records
-    const recentRecords = await this.prisma.attendance.findMany({
-      where: {
-        student: { schoolId },
-      },
-      orderBy: { date: 'desc' },
-      take: 10,
-      include: {
-        student: {
-          include: {
-            user: { select: { firstName: true, lastName: true } },
-            class: { select: { name: true } },
-            section: { select: { name: true } },
-          },
-        },
-      },
-    });
-
-    return {
-      overview: {
-        studentPresence,
-        staffPresence,
-        absences,
-        totalStudents,
-        totalTeachers,
-        totalClasses,
-        todayPresent,
-        todayAbsent,
-      },
-      weeklyTrend,
-      classBreakdown,
-      recentRecords: recentRecords.map((r) => ({
-        id: r.id,
-        studentName: `${r.student.user.firstName} ${r.student.user.lastName}`,
-        rollNumber: r.student.rollNumber,
-        className: `${r.student.class?.name || ''} ${r.student.section?.name ? '-' + r.student.section.name : ''}`.trim(),
-        status: r.status,
-        date: r.date,
-      })),
-    };
+      CACHE_TTL.DASHBOARD_SECONDS,
+    );
   }
 }

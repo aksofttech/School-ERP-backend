@@ -1,7 +1,8 @@
 import { IsOptional, IsUUID, IsDateString } from 'class-validator';
 import { Type } from 'class-transformer';
+import { PaginationDto } from '../../common/utils/pagination.dto';
 
-export class AttendanceReportDto {
+export class AttendanceReportDto extends PaginationDto {
   @IsOptional()
   @IsUUID()
   @Type(() => String)

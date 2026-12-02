@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import {
   PaginationDto,
   PaginatedResult,
+  normalizePagination,
 } from '../../common/utils/pagination.dto';
 
 @Injectable()
@@ -10,10 +11,16 @@ export class SystemLogsService {
   constructor(private readonly prisma: PrismaService) {}
 
   async findAll(paginationDto: PaginationDto): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 20 } = paginationDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(paginationDto, 20);
+    const visibleWhere = {
+      NOT: {
+        level: {
+          startsWith: 'INTERNAL_',
+        },
+      },
+    };
 
-    let total = await this.prisma.systemLog.count();
+    let total = await this.prisma.systemLog.count({ where: visibleWhere });
     if (total === 0) {
       // Seed initial operational logs
       const now = new Date();
@@ -56,12 +63,19 @@ export class SystemLogsService {
           },
         ],
       });
-      total = await this.prisma.systemLog.count();
+      total = await this.prisma.systemLog.count({ where: visibleWhere });
     }
 
     const data = await this.prisma.systemLog.findMany({
+      where: visibleWhere,
       skip,
       take: limit,
+      select: {
+        id: true,
+        level: true,
+        message: true,
+        createdAt: true,
+      },
       orderBy: { createdAt: 'desc' },
     });
 

@@ -1,4 +1,5 @@
 import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
+import { IsStrongPasswordPolicy } from '../../common/utils/password-policy';
 
 export class RegisterDto {
   @IsEmail()
@@ -7,7 +8,8 @@ export class RegisterDto {
 
   @IsString()
   @IsNotEmpty()
-  @MinLength(6)
+  @MinLength(8)
+  @IsStrongPasswordPolicy()
   password: string;
 
   @IsString()

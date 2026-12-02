@@ -9,12 +9,16 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateSubjectDto } from './dto/create-subject.dto';
 import { UpdateSubjectDto } from './dto/update-subject.dto';
 import { ListSubjectsDto } from './dto/list-subjects.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 import { Role } from '@prisma/client';
 
 @Injectable()
 export class SubjectsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   /**
    * Create subject for a school
@@ -42,6 +46,7 @@ export class SubjectsService {
         code,
         schoolId: currentUser.schoolId,
       },
+      select: { id: true },
     });
 
     if (existingSubject) {
@@ -54,8 +59,12 @@ export class SubjectsService {
     if (teacherId) {
       const teacher = await this.prisma.teacher.findUnique({
         where: { id: teacherId },
-        include: {
-          user: true,
+        select: {
+          id: true,
+          schoolId: true,
+          user: {
+            select: { role: true },
+          },
         },
       });
 
@@ -80,9 +89,16 @@ export class SubjectsService {
         schoolId: currentUser.schoolId,
         teacherId: teacherId || null,
       },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        code: true,
+        schoolId: true,
+        teacherId: true,
+        createdAt: true,
         teacher: {
-          include: {
+          select: {
+            id: true,
             user: {
               select: {
                 id: true,
@@ -96,23 +112,22 @@ export class SubjectsService {
       },
     });
 
+    await this.cache.delByPrefix(`subjects:school:${currentUser.schoolId}:`);
+
     return subject;
   }
 
   /**
-   * List subjects
-   * - SCHOOL_ADMIN can see all subjects in their school
-   * - TEACHER can only see subjects assigned to them
-   * - Can filter by classId (for class-wise listing)
+   * List subjects (paginated max 50 items per page, cached 10 min)
    */
   async findAll(
     listSubjectsDto: ListSubjectsDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 10, classId } = listSubjectsDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(listSubjectsDto, 10);
 
     const where: any = {};
+    let scopeKey = '';
 
     if (currentUser.role === Role.SCHOOL_ADMIN) {
       if (!currentUser.schoolId) {
@@ -120,14 +135,14 @@ export class SubjectsService {
           'School admin must be associated with a school',
         );
       }
-      // SCHOOL_ADMIN sees all subjects in their school
       where.schoolId = currentUser.schoolId;
+      scopeKey = `school:${currentUser.schoolId}`;
     } else if (currentUser.role === Role.TEACHER) {
-      // TEACHER can only see subjects assigned to them
       const teacher = await this.prisma.teacher.findFirst({
         where: {
           userId: currentUser.userId,
         },
+        select: { id: true, schoolId: true },
       });
 
       if (!teacher) {
@@ -135,58 +150,70 @@ export class SubjectsService {
       }
 
       where.teacherId = teacher.id;
+      scopeKey = `school:${teacher.schoolId}:teacher:${teacher.id}`;
     } else {
       throw new ForbiddenException(
         'Only SCHOOL_ADMIN and TEACHER can view subjects',
       );
     }
 
-    // Note: classId filter is for future use if Subject-Class relationship is added
-    // For now, we'll just list subjects by school/teacher
+    const cacheKey = `subjects:${scopeKey}:p${page}:l${limit}:c${listSubjectsDto.classId || 'all'}`;
 
-    const [data, total] = await Promise.all([
-      this.prisma.subject.findMany({
-        where,
-        skip,
-        take: limit,
-        include: {
-          teacher: {
-            include: {
-              user: {
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const [data, total] = await Promise.all([
+          this.prisma.subject.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              name: true,
+              code: true,
+              schoolId: true,
+              teacherId: true,
+              createdAt: true,
+              teacher: {
                 select: {
                   id: true,
-                  firstName: true,
-                  lastName: true,
-                  email: true,
+                  user: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                      email: true,
+                    },
+                  },
                 },
               },
             },
-          },
-        },
-        orderBy: { name: 'asc' },
-      }),
-      this.prisma.subject.count({ where }),
-    ]);
+            orderBy: { name: 'asc' },
+          }),
+          this.prisma.subject.count({ where }),
+        ]);
 
-    return {
-      data,
-      meta: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
+        return {
+          data,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        };
       },
-    };
+      CACHE_TTL.LIST_SECONDS,
+    );
   }
 
   /**
-   * List subjects by class
-   * Returns all subjects for a school, filtered conceptually by class
-   * (Since schema doesn't have direct Subject-Class relationship)
+   * List subjects by class (paginated max 50 items per page, cached 10 min)
    */
   async findByClass(
     classId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     if (currentUser.role === Role.TEACHER) {
       throw new ForbiddenException('Teachers cannot filter subjects by class');
@@ -204,9 +231,9 @@ export class SubjectsService {
       );
     }
 
-    // Verify class exists and belongs to the school
     const classEntity = await this.prisma.class.findUnique({
       where: { id: classId },
+      select: { id: true, name: true, schoolId: true },
     });
 
     if (!classEntity) {
@@ -219,36 +246,59 @@ export class SubjectsService {
       );
     }
 
-    // Return all subjects for the school (since subjects are school-wide)
-    // In a real scenario, you might want to add a Subject-Class relationship
-    const subjects = await this.prisma.subject.findMany({
-      where: {
-        schoolId: currentUser.schoolId,
-      },
-      include: {
-        teacher: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-                email: true,
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const cacheKey = `subjects:school:${currentUser.schoolId}:class:${classId}:p${page}:l${limit}`;
+
+    return this.cache.getOrSet(
+      cacheKey,
+      async () => {
+        const where = { schoolId: currentUser.schoolId! };
+        const [subjects, total] = await Promise.all([
+          this.prisma.subject.findMany({
+            where,
+            skip,
+            take: limit,
+            select: {
+              id: true,
+              name: true,
+              code: true,
+              teacherId: true,
+              teacher: {
+                select: {
+                  id: true,
+                  user: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                      email: true,
+                    },
+                  },
+                },
               },
             },
-          },
-        },
-      },
-      orderBy: { name: 'asc' },
-    });
+            orderBy: { name: 'asc' },
+          }),
+          this.prisma.subject.count({ where }),
+        ]);
 
-    return {
-      class: {
-        id: classEntity.id,
-        name: classEntity.name,
+        return {
+          class: {
+            id: classEntity.id,
+            name: classEntity.name,
+          },
+          data: subjects,
+          subjects,
+          meta: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        };
       },
-      subjects,
-    };
+      CACHE_TTL.LIST_SECONDS,
+    );
   }
 
   /**
@@ -381,9 +431,15 @@ export class SubjectsService {
     const updatedSubject = await this.prisma.subject.update({
       where: { id },
       data: updateSubjectDto,
-      include: {
+      select: {
+        id: true,
+        name: true,
+        code: true,
+        schoolId: true,
+        teacherId: true,
         teacher: {
-          include: {
+          select: {
+            id: true,
             user: {
               select: {
                 id: true,
@@ -396,6 +452,8 @@ export class SubjectsService {
         },
       },
     });
+
+    await this.cache.delByPrefix(`subjects:school:${currentUser.schoolId}:`);
 
     return updatedSubject;
   }
@@ -436,6 +494,8 @@ export class SubjectsService {
     await this.prisma.subject.delete({
       where: { id },
     });
+
+    await this.cache.delByPrefix(`subjects:school:${currentUser.schoolId}:`);
 
     return {
       message: `Subject "${subject.name}" has been deleted successfully`,

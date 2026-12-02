@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ListAuditLogsDto } from './dto/list-audit-logs.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { PaginatedResult, normalizePagination } from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 
 @Injectable()
@@ -29,14 +29,12 @@ export class AuditService {
     }
 
     const {
-      page = 1,
-      limit = 10,
       userId,
       action,
       startDate,
       endDate,
     } = listAuditLogsDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(listAuditLogsDto, 10);
 
     const where: any = {};
 
@@ -262,13 +260,11 @@ export class AuditService {
     }
 
     const {
-      page = 1,
-      limit = 10,
       action,
       startDate,
       endDate,
     } = listAuditLogsDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(listAuditLogsDto, 10);
 
     const where: any = {
       userId,
@@ -373,9 +369,13 @@ export class AuditService {
       }
     }
 
-    // Get all audit logs for the user
+    // Get audit logs summary fields for the user (no SELECT *)
     const auditLogs = await this.prisma.auditLog.findMany({
       where: { userId },
+      select: {
+        action: true,
+        createdAt: true,
+      },
       orderBy: { createdAt: 'desc' },
     });
 
@@ -472,10 +472,13 @@ export class AuditService {
       }
     }
 
-    // Get all audit logs
+    // Get audit logs summary fields (no SELECT *)
     const auditLogs = await this.prisma.auditLog.findMany({
       where,
-      include: {
+      select: {
+        action: true,
+        userId: true,
+        createdAt: true,
         user: {
           select: {
             id: true,

@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
 import { PrismaModule } from './prisma/prisma.module';
+import { CacheModule } from './common/cache/cache.module';
 import { AuthModule } from './auth/auth.module';
 import { UsersModule } from './users/users.module';
 import { StudentsModule } from './students/students.module';
@@ -26,6 +27,7 @@ import { SuperAdminModule } from './super-admin/super-admin.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { PayrollModule } from './payroll/payroll.module';
+import { BulkImportModule } from './bulk-import/bulk-import.module';
 import { AppController } from './app.controller';
 import authConfig from './config/auth.config';
 
@@ -38,6 +40,7 @@ import authConfig from './config/auth.config';
     }),
     ScheduleModule.forRoot(),
     PrismaModule,
+    CacheModule,
     AuthModule,
     UsersModule,
     StudentsModule,
@@ -62,8 +65,7 @@ import authConfig from './config/auth.config';
     DashboardModule,
     NotificationsModule,
     PayrollModule,
-    AuthModule,
-    PrismaModule,
+    BulkImportModule,
   ],
   controllers: [AppController],
 })

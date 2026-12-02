@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
 
 @Injectable()
 export class NotificationsService {
@@ -27,34 +28,90 @@ export class NotificationsService {
   }
 
   /**
-   * Find all unread notifications for a user
+   * Find unread notifications for a user (paginated, max 50)
    */
-  async findAllUnread(userId: string) {
-    return this.prisma.notification.findMany({
-      where: {
-        userId,
-        isRead: false,
+  async findAllUnread(
+    userId: string,
+    paginationDto?: PaginationDto,
+  ): Promise<PaginatedResult<any>> {
+    const { page, limit, skip } = normalizePagination(paginationDto, 10);
+    const where = {
+      userId,
+      isRead: false,
+    };
+
+    const [data, total] = await Promise.all([
+      this.prisma.notification.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          title: true,
+          message: true,
+          type: true,
+          isRead: true,
+          createdAt: true,
+        },
+        orderBy: {
+          createdAt: 'desc',
+        },
+      }),
+      this.prisma.notification.count({ where }),
+    ]);
+
+    return {
+      data,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
       },
-      orderBy: {
-        createdAt: 'desc',
-      },
-      take: 10,
-    });
+    };
   }
 
   /**
-   * Get all notifications for a user (paginated)
+   * Get all notifications for a user (paginated, max 50)
    */
-  async findAll(userId: string, limit: number = 20) {
-    return this.prisma.notification.findMany({
-      where: {
-        userId,
+  async findAll(
+    userId: string,
+    paginationDto?: PaginationDto | number,
+  ): Promise<PaginatedResult<any>> {
+    const dto =
+      typeof paginationDto === 'number' ? { limit: paginationDto } : paginationDto;
+    const { page, limit, skip } = normalizePagination(dto, 20);
+    const where = { userId };
+
+    const [data, total] = await Promise.all([
+      this.prisma.notification.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          title: true,
+          message: true,
+          type: true,
+          isRead: true,
+          createdAt: true,
+        },
+        orderBy: {
+          createdAt: 'desc',
+        },
+      }),
+      this.prisma.notification.count({ where }),
+    ]);
+
+    return {
+      data,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
       },
-      orderBy: {
-        createdAt: 'desc',
-      },
-      take: limit,
-    });
+    };
   }
 
   /**

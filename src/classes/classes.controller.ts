@@ -6,11 +6,13 @@ import {
   Patch,
   Param,
   Delete,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { ClassesService } from './classes.service';
 import { CreateClassDto } from './dto/create-class.dto';
 import { UpdateClassDto } from './dto/update-class.dto';
+import { PaginationDto } from '../common/utils/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -32,12 +34,15 @@ export class ClassesController {
   }
 
   @Get()
-  findAll(@CurrentUser() user: any) {
-    return this.classesService.findAll({
-      userId: user.userId,
-      role: user.role,
-      schoolId: user.schoolId,
-    });
+  findAll(@Query() paginationDto: PaginationDto, @CurrentUser() user: any) {
+    return this.classesService.findAll(
+      {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      },
+      paginationDto,
+    );
   }
 
   @Get(':id')

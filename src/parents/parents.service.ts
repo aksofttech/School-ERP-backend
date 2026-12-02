@@ -6,11 +6,21 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { ensureUniqueUserPhone } from '../common/utils/business-validation';
+import {
+  decryptSensitiveValue,
+  encryptSensitiveValue,
+  maskSensitiveValue,
+} from '../common/utils/encryption.util';
+import {
+  assertStrongPassword,
+  recordPasswordHistory,
+} from '../common/utils/password-policy';
 import { CreateParentDto } from './dto/create-parent.dto';
 import { UpdateParentDto } from './dto/update-parent.dto';
 import { MapStudentsDto } from './dto/map-students.dto';
 import { ListParentsDto } from './dto/list-parents.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
 import * as bcrypt from 'bcrypt';
 import { Role } from '@prisma/client';
 
@@ -36,8 +46,20 @@ export class ParentsService {
       );
     }
 
-    const { email, password, firstName, lastName, phone, studentIds } =
-      createParentDto;
+    const {
+      email,
+      password,
+      firstName,
+      lastName,
+      phone,
+      studentIds,
+      aadharNumber,
+      bankAccountNumber,
+      bankIfsc,
+      bankAccountHolder,
+    } = createParentDto;
+
+    assertStrongPassword(password);
 
     // Check if user with email already exists
     const existingUser = await this.prisma.user.findUnique({
@@ -47,6 +69,8 @@ export class ParentsService {
     if (existingUser) {
       throw new ConflictException('User with this email already exists');
     }
+
+    await ensureUniqueUserPhone(this.prisma, phone, undefined, 'Parent');
 
     // Validate students if provided
     if (studentIds && studentIds.length > 0) {
@@ -76,7 +100,7 @@ export class ParentsService {
     const hashedPassword = await bcrypt.hash(password, 10);
 
     // Use transaction to create user and parent atomically
-    return await this.prisma.$transaction(async (tx) => {
+    const createdParent = await this.prisma.$transaction(async (tx) => {
       // Create user
       const user = await tx.user.create({
         data: {
@@ -140,8 +164,141 @@ export class ParentsService {
         },
       });
 
-      return parent;
+      return { parent, userId: user.id };
     });
+
+    await recordPasswordHistory(this.prisma, createdParent.userId, hashedPassword);
+
+    if (aadharNumber || bankAccountNumber || bankIfsc || bankAccountHolder) {
+      await this.saveEncryptedSensitiveDetails(createdParent.parent.id, {
+        aadharNumber,
+        bankAccountNumber,
+        bankIfsc,
+        bankAccountHolder,
+      });
+    }
+
+    return createdParent.parent;
+  }
+
+  private sensitiveKey(parentId: string): string {
+    return `INTERNAL_PARENT_KYC:${parentId}`;
+  }
+
+  /**
+   * Stores parent Aadhar and bank account details encrypted at rest using AES-256-GCM.
+   */
+  async saveEncryptedSensitiveDetails(
+    parentId: string,
+    payload: {
+      aadharNumber?: string;
+      bankAccountNumber?: string;
+      bankIfsc?: string;
+      bankAccountHolder?: string;
+    },
+  ) {
+    const encryptedBlob = {
+      aadharNumber: payload.aadharNumber
+        ? encryptSensitiveValue(payload.aadharNumber)
+        : undefined,
+      bankAccountNumber: payload.bankAccountNumber
+        ? encryptSensitiveValue(payload.bankAccountNumber)
+        : undefined,
+      bankIfsc: payload.bankIfsc
+        ? encryptSensitiveValue(payload.bankIfsc.toUpperCase())
+        : undefined,
+      bankAccountHolder: payload.bankAccountHolder
+        ? encryptSensitiveValue(payload.bankAccountHolder)
+        : undefined,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const existing = await this.prisma.systemLog.findFirst({
+      where: { level: this.sensitiveKey(parentId) },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const serialized = JSON.stringify(encryptedBlob);
+    if (existing) {
+      await this.prisma.systemLog.update({
+        where: { id: existing.id },
+        data: { message: serialized },
+      });
+    } else {
+      await this.prisma.systemLog.create({
+        data: {
+          level: this.sensitiveKey(parentId),
+          message: serialized,
+        },
+      });
+    }
+  }
+
+  async getSensitiveDetails(
+    parentId: string,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+    includeDecrypted = false,
+  ) {
+    const parent = await this.prisma.parent.findUnique({
+      where: { id: parentId },
+      select: { id: true, userId: true, schoolId: true },
+    });
+
+    if (!parent) {
+      throw new NotFoundException(`Parent with ID ${parentId} not found`);
+    }
+
+    if (currentUser.role === Role.SCHOOL_ADMIN) {
+      if (!currentUser.schoolId || parent.schoolId !== currentUser.schoolId) {
+        throw new ForbiddenException('Access denied.');
+      }
+    } else if (currentUser.role === Role.PARENT) {
+      if (parent.userId !== currentUser.userId) {
+        throw new ForbiddenException('Access denied.');
+      }
+    } else {
+      throw new ForbiddenException('Insufficient permissions.');
+    }
+
+    const row = await this.prisma.systemLog.findFirst({
+      where: { level: this.sensitiveKey(parentId) },
+      orderBy: { createdAt: 'desc' },
+      select: { message: true, createdAt: true },
+    });
+
+    if (!row) {
+      return {
+        parentId,
+        aadharMasked: null,
+        bankAccountMasked: null,
+        bankIfscMasked: null,
+        bankAccountHolder: null,
+        encryptedAtRest: true,
+      };
+    }
+
+    const parsed = JSON.parse(row.message);
+    const aadhar = decryptSensitiveValue(parsed.aadharNumber);
+    const bankAccount = decryptSensitiveValue(parsed.bankAccountNumber);
+    const ifsc = decryptSensitiveValue(parsed.bankIfsc);
+    const holder = decryptSensitiveValue(parsed.bankAccountHolder);
+
+    return {
+      parentId,
+      aadharMasked: maskSensitiveValue(aadhar, 4),
+      bankAccountMasked: maskSensitiveValue(bankAccount, 4),
+      bankIfscMasked: maskSensitiveValue(ifsc, 4),
+      bankAccountHolder: holder,
+      ...(includeDecrypted
+        ? {
+            aadharNumber: aadhar,
+            bankAccountNumber: bankAccount,
+            bankIfsc: ifsc,
+          }
+        : {}),
+      encryptedAtRest: true,
+      updatedAt: parsed.updatedAt || row.createdAt,
+    };
   }
 
   /**
@@ -162,8 +319,7 @@ export class ParentsService {
       );
     }
 
-    const { page = 1, limit = 10 } = listParentsDto;
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(listParentsDto, 10);
 
     const where = {
       schoolId: currentUser.schoolId,
@@ -316,18 +472,28 @@ export class ParentsService {
       );
     }
 
-    return parent;
+    const kycMasked = await this.getSensitiveDetails(parent.id, currentUser, false).catch(
+      () => null,
+    );
+
+    return {
+      ...parent,
+      kycMasked,
+    };
   }
 
   /**
    * Get linked students for parent
    * PARENT can view their linked students
    */
-  async getLinkedStudents(currentUser: {
-    userId: string;
-    role: Role;
-    schoolId?: string;
-  }) {
+  async getLinkedStudents(
+    currentUser: {
+      userId: string;
+      role: Role;
+      schoolId?: string;
+    },
+    paginationDto?: PaginationDto,
+  ) {
     if (currentUser.role !== Role.PARENT) {
       throw new ForbiddenException('Only PARENT can view linked students');
     }
@@ -336,36 +502,14 @@ export class ParentsService {
       where: {
         userId: currentUser.userId,
       },
-      include: {
+      select: {
+        id: true,
+        userId: true,
         user: {
           select: {
             id: true,
             firstName: true,
             lastName: true,
-          },
-        },
-        students: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-                email: true,
-              },
-            },
-            class: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
-            section: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
           },
         },
       },
@@ -374,6 +518,49 @@ export class ParentsService {
     if (!parent) {
       throw new NotFoundException('Parent profile not found');
     }
+
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const where = {
+      parents: { some: { id: parent.id } },
+    };
+
+    const [students, total] = await Promise.all([
+      this.prisma.student.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          rollNumber: true,
+          gender: true,
+          dob: true,
+          classId: true,
+          sectionId: true,
+          user: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+            },
+          },
+          class: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+          section: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+        },
+        orderBy: { rollNumber: 'asc' },
+      }),
+      this.prisma.student.count({ where }),
+    ]);
 
     return {
       parent: {
@@ -384,7 +571,14 @@ export class ParentsService {
           lastName: parent.user.lastName,
         },
       },
-      students: parent.students,
+      students,
+      data: students,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
     };
   }
 
@@ -528,6 +722,15 @@ export class ParentsService {
     if (parent.schoolId !== currentUser.schoolId) {
       throw new ForbiddenException(
         'Access denied. You can only update parents from your school',
+      );
+    }
+
+    if (updateParentDto.phone) {
+      await ensureUniqueUserPhone(
+        this.prisma,
+        updateParentDto.phone,
+        parent.userId,
+        'Parent',
       );
     }
 

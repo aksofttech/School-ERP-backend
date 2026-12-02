@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 
 export interface GlobalSettingsData {
   general: {
@@ -105,9 +106,13 @@ const DEFAULT_SETTINGS: GlobalSettingsData = {
   },
 };
 
+const GLOBAL_SETTINGS_CACHE_KEY = 'settings:global';
+
 @Injectable()
 export class SettingsService {
   private readonly filePath = path.join(process.cwd(), 'global-settings.json');
+
+  constructor(private readonly cache: RedisCacheService) {}
 
   private loadSettings(): GlobalSettingsData {
     try {
@@ -130,16 +135,20 @@ export class SettingsService {
     }
   }
 
-  findAll(): GlobalSettingsData {
-    return this.loadSettings();
+  async findAll(): Promise<GlobalSettingsData> {
+    return this.cache.getOrSet(
+      GLOBAL_SETTINGS_CACHE_KEY,
+      async () => this.loadSettings(),
+      CACHE_TTL.SETTINGS_SECONDS,
+    );
   }
 
-  findOne(key: string): any {
-    const all = this.loadSettings();
+  async findOne(key: string): Promise<any> {
+    const all = await this.findAll();
     return (all as any)[key] ?? null;
   }
 
-  updateAll(data: Partial<GlobalSettingsData>): GlobalSettingsData {
+  async updateAll(data: Partial<GlobalSettingsData>): Promise<GlobalSettingsData> {
     const current = this.loadSettings();
     const updated = {
       ...current,
@@ -155,13 +164,15 @@ export class SettingsService {
       maintenance: { ...current.maintenance, ...(data.maintenance || {}) },
     };
     this.saveSettings(updated);
+    await this.cache.set(GLOBAL_SETTINGS_CACHE_KEY, updated, CACHE_TTL.SETTINGS_SECONDS);
     return updated;
   }
 
-  update(key: string, data: any): GlobalSettingsData {
+  async update(key: string, data: any): Promise<GlobalSettingsData> {
     const current = this.loadSettings();
     (current as any)[key] = { ...(current as any)[key], ...data };
     this.saveSettings(current);
+    await this.cache.set(GLOBAL_SETTINGS_CACHE_KEY, current, CACHE_TTL.SETTINGS_SECONDS);
     return current;
   }
 
@@ -173,11 +184,12 @@ export class SettingsService {
     };
   }
 
-  backupDb() {
+  async backupDb() {
     const backupId = `bkp_${Date.now()}`;
     const current = this.loadSettings();
     current.maintenance.lastBackup = new Date().toISOString();
     this.saveSettings(current);
+    await this.cache.set(GLOBAL_SETTINGS_CACHE_KEY, current, CACHE_TTL.SETTINGS_SECONDS);
 
     return {
       success: true,
@@ -187,9 +199,12 @@ export class SettingsService {
     };
   }
 
-  clearCache() {
+  async clearCache() {
+    const result = await this.cache.flushAll();
     return {
       success: true,
+      backend: result.backend,
+      clearedKeys: result.clearedKeys,
       message:
         'System application caches and sessions cache successfully flushed.',
       flushedAt: new Date().toISOString(),

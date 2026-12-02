@@ -9,6 +9,7 @@ import {
   Min,
   IsArray,
 } from 'class-validator';
+import { IsStrongPasswordPolicy } from '../../common/utils/password-policy';
 
 export class CreateTeacherDto {
   // User fields
@@ -19,6 +20,7 @@ export class CreateTeacherDto {
   @IsString()
   @IsNotEmpty()
   @MinLength(8, { message: 'Password must be at least 8 characters long' })
+  @IsStrongPasswordPolicy()
   password: string;
 
   @IsString()

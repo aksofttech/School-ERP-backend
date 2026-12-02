@@ -9,11 +9,18 @@ import { CreateTicketDto } from './dto/create-ticket.dto';
 import { UpdateTicketDto } from './dto/update-ticket.dto';
 import { AddMessageDto } from './dto/add-message.dto';
 import { ListTicketsDto } from './dto/list-tickets.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { SubmitFeedbackDto } from './dto/submit-feedback.dto';
+import { AppLogger } from '../common/logger';
+import {
+  PaginatedResult,
+  normalizePagination,
+} from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 
 @Injectable()
 export class SupportService {
+  private readonly logger = new AppLogger(SupportService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   /**
@@ -40,6 +47,7 @@ export class SupportService {
         where: {
           userId: currentUser.userId,
         },
+        select: { id: true },
       });
 
       if (!student) {
@@ -59,8 +67,9 @@ export class SupportService {
         where: {
           userId: currentUser.userId,
         },
-        include: {
-          students: true,
+        select: {
+          id: true,
+          students: { select: { id: true } },
         },
       });
 
@@ -150,8 +159,8 @@ export class SupportService {
     listTicketsDto: ListTicketsDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 10, status, priority } = listTicketsDto;
-    const skip = (page - 1) * limit;
+    const { status, priority } = listTicketsDto;
+    const { page, limit, skip } = normalizePagination(listTicketsDto, 10);
 
     // TODO: Once SupportTicket model is added, use this structure:
     // const where: any = {
@@ -534,6 +543,44 @@ export class SupportService {
       sentBy: currentUser.userId,
       createdAt: new Date(),
       note: 'SupportTicket and SupportMessage models need to be added to schema.prisma for message addition. Structure is ready for integration.',
+    };
+  }
+
+  /**
+   * Stores product feedback submitted from any authenticated role via AuditLog + structured logger.
+   */
+  async submitFeedback(
+    dto: SubmitFeedbackDto,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+  ) {
+    const cleanCategory = (dto.category || 'GENERAL').toUpperCase();
+    const cleanRating = dto.rating ?? 5;
+    const cleanMessage = dto.message.trim();
+    const cleanPage = (dto.pageUrl || '/').trim();
+
+    this.logger.info('User feedback submitted', {
+      userId: currentUser.userId,
+      role: currentUser.role,
+      schoolId: currentUser.schoolId || null,
+      category: cleanCategory,
+      rating: cleanRating,
+      pageUrl: cleanPage,
+    });
+
+    await this.prisma.auditLog
+      .create({
+        data: {
+          userId: currentUser.userId,
+          action: `USER_FEEDBACK [${cleanCategory}] (${cleanRating}/5) @ ${cleanPage}: ${cleanMessage.slice(0, 300)}`,
+          ip: 'app-feedback',
+        },
+      })
+      .catch(() => undefined);
+
+    return {
+      success: true,
+      message: 'Aapka feedback mil gaya hai. Shukriya!',
+      submittedAt: new Date().toISOString(),
     };
   }
 }

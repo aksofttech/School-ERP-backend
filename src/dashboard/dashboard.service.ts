@@ -1,13 +1,17 @@
 import { Injectable, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
 import { Role, AttendanceStatus, FeeStatus, DayOfWeek, NoticeAudience, NoticeStatus } from '@prisma/client';
 
 @Injectable()
 export class DashboardService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: RedisCacheService,
+  ) {}
 
   /**
-   * Get dashboard statistics for admin
+   * Get dashboard statistics for admin (cached 5 min)
    */
   async getAdminStats(currentUser: {
     userId: string;
@@ -20,50 +24,97 @@ export class DashboardService {
       );
     }
 
+    return this.cache.getOrSet(
+      `dashboard:admin:${currentUser.schoolId}`,
+      async () => this.computeAdminStats(currentUser.schoolId!),
+      CACHE_TTL.DASHBOARD_SECONDS,
+    );
+  }
+
+  private async computeAdminStats(schoolId: string) {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const tomorrow = new Date(today);
     tomorrow.setDate(tomorrow.getDate() + 1);
 
-    // Get total students count
-    const totalStudents = await this.prisma.student.count({
-      where: {
-        schoolId: currentUser.schoolId,
-        user: {
-          isActive: true,
-        },
-      },
-    });
+    const startDate = new Date();
+    startDate.setDate(startDate.getDate() - 6);
+    startDate.setHours(0, 0, 0, 0);
+    const endDate = new Date();
+    endDate.setDate(endDate.getDate() + 1);
+    endDate.setHours(0, 0, 0, 0);
 
-    // Get total teachers count
-    const totalTeachers = await this.prisma.teacher.count({
-      where: {
-        schoolId: currentUser.schoolId,
-        user: {
-          isActive: true,
+    const [
+      totalStudents,
+      totalTeachers,
+      activeClasses,
+      todayAttendance,
+      recentActivities,
+      fullWeekAttendance,
+      totalVehicles,
+      vehiclesList,
+      totalUsers,
+    ] = await Promise.all([
+      this.prisma.student.count({
+        where: { schoolId, user: { isActive: true } },
+      }),
+      this.prisma.teacher.count({
+        where: { schoolId, user: { isActive: true } },
+      }),
+      this.prisma.class.count({
+        where: { schoolId },
+      }),
+      this.prisma.attendance.findMany({
+        where: {
+          date: { gte: today, lt: tomorrow },
+          student: { schoolId },
         },
-      },
-    });
-
-    // Get active classes count
-    const activeClasses = await this.prisma.class.count({
-      where: {
-        schoolId: currentUser.schoolId,
-      },
-    });
-
-    // Get today's attendance statistics
-    const todayAttendance = await this.prisma.attendance.findMany({
-      where: {
-        date: {
-          gte: today,
-          lt: tomorrow,
+        select: { status: true },
+      }),
+      this.prisma.auditLog.findMany({
+        where: { user: { schoolId } },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+        select: {
+          id: true,
+          action: true,
+          createdAt: true,
+          user: {
+            select: {
+              firstName: true,
+              lastName: true,
+              role: true,
+            },
+          },
         },
-        student: {
-          schoolId: currentUser.schoolId,
+      }),
+      this.prisma.attendance.findMany({
+        where: {
+          date: { gte: startDate, lt: endDate },
+          student: { schoolId },
         },
-      },
-    });
+        select: { date: true, status: true },
+      }),
+      this.prisma.vehicle.count({
+        where: { schoolId },
+      }),
+      this.prisma.vehicle.findMany({
+        where: { schoolId },
+        take: 6,
+        orderBy: { number: 'asc' },
+        select: {
+          id: true,
+          number: true,
+          driver: true,
+          model: true,
+          phone: true,
+          capacity: true,
+        },
+      }),
+      this.prisma.user.count({
+        where: { schoolId, isActive: true },
+      }),
+    ]);
 
     const totalTodayAttendance = todayAttendance.length;
     const presentCount = todayAttendance.filter(
@@ -74,51 +125,7 @@ export class DashboardService {
         ? Math.round((presentCount / totalTodayAttendance) * 100)
         : 0;
 
-    // Get recent activities (last 10) - filter by users in the same school
-    const recentActivities = await this.prisma.auditLog.findMany({
-      where: {
-        user: {
-          schoolId: currentUser.schoolId,
-        },
-      },
-      orderBy: {
-        createdAt: 'desc',
-      },
-      take: 10,
-      include: {
-        user: {
-          select: {
-            firstName: true,
-            lastName: true,
-            role: true,
-          },
-        },
-      },
-    });
-
-    // Get attendance history for the last 7 days
     const attendanceHistory = [];
-
-    // Find the start date (6 days ago, start of day)
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - 6);
-    startDate.setHours(0, 0, 0, 0);
-
-    const endDate = new Date();
-    endDate.setDate(endDate.getDate() + 1);
-    endDate.setHours(0, 0, 0, 0);
-
-    const fullWeekAttendance = await this.prisma.attendance.findMany({
-      where: {
-        date: { gte: startDate, lt: endDate },
-        student: { schoolId: currentUser.schoolId },
-      },
-      select: {
-        date: true,
-        status: true,
-      },
-    });
-
     for (let i = 6; i >= 0; i--) {
       const date = new Date();
       date.setDate(date.getDate() - i);
@@ -148,27 +155,10 @@ export class DashboardService {
       });
     }
 
-    // Get transport vehicles & details
-    const [totalVehicles, vehiclesList] = await Promise.all([
-      this.prisma.vehicle.count({
-        where: { schoolId: currentUser.schoolId },
-      }),
-      this.prisma.vehicle.findMany({
-        where: { schoolId: currentUser.schoolId },
-        take: 6,
-        orderBy: { number: 'asc' },
-      }),
-    ]);
-
     const totalCapacity = vehiclesList.reduce(
       (sum, v) => sum + (v.capacity || 0),
       0,
     );
-
-    // Get total users for this school
-    const totalUsers = await this.prisma.user.count({
-      where: { schoolId: currentUser.schoolId, isActive: true },
-    });
 
     return {
       statistics: {
@@ -198,9 +188,23 @@ export class DashboardService {
    * Get teacher dashboard statistics
    */
   async getTeacherStats(userId: string, schoolId: string) {
+    return this.cache.getOrSet(
+      `dashboard:teacher:${userId}`,
+      () => this.computeTeacherStats(userId, schoolId),
+      CACHE_TTL.DASHBOARD_SECONDS,
+    );
+  }
+
+  private async computeTeacherStats(userId: string, schoolId: string) {
     const teacher = await this.prisma.teacher.findUnique({
       where: { userId },
-      include: { user: true },
+      select: {
+        id: true,
+        schoolId: true,
+        qualification: true,
+        experience: true,
+        user: { select: { firstName: true, lastName: true, email: true } },
+      },
     });
 
     if (!teacher) throw new ForbiddenException('Teacher profile not found');
@@ -236,6 +240,7 @@ export class DashboardService {
         student: { classId: { in: finalClassIds } },
         date: { gte: thirtyDaysAgo },
       },
+      select: { status: true },
     });
 
     const totalAttendance = attendance.length;
@@ -287,7 +292,15 @@ export class DashboardService {
       where: { teacherId: teacher.id },
       orderBy: { dueDate: 'asc' },
       take: 6,
-      include: { class: true, subject: true },
+      select: {
+        id: true,
+        title: true,
+        dueDate: true,
+        classId: true,
+        description: true,
+        class: { select: { name: true } },
+        subject: { select: { name: true } },
+      },
     });
 
     // Today's lecture schedule
@@ -306,7 +319,15 @@ export class DashboardService {
     const todaySchedule = await this.prisma.timetable.findMany({
       where: { teacherId: teacher.id, day: activeDay },
       orderBy: { startTime: 'asc' },
-      include: { class: true, subject: true },
+      select: {
+        id: true,
+        day: true,
+        startTime: true,
+        endTime: true,
+        room: true,
+        class: { select: { name: true } },
+        subject: { select: { name: true } },
+      },
     });
 
     const recentNotices = await this.prisma.notice.findMany({
@@ -317,6 +338,12 @@ export class DashboardService {
       },
       orderBy: { publishDate: 'desc' },
       take: 3,
+      select: {
+        id: true,
+        title: true,
+        publishDate: true,
+        audience: true,
+      },
     });
 
     return {
@@ -366,12 +393,24 @@ export class DashboardService {
    * Get student dashboard statistics
    */
   async getStudentStats(userId: string, schoolId: string) {
-    console.log(`[DashboardService] Getting stats for student: ${userId}`);
+    return this.cache.getOrSet(
+      `dashboard:student:${userId}`,
+      () => this.computeStudentStats(userId, schoolId),
+      CACHE_TTL.DASHBOARD_SECONDS,
+    );
+  }
+
+  private async computeStudentStats(userId: string, schoolId: string) {
     const student = await this.prisma.student.findUnique({
       where: { userId },
-      include: {
-        class: true,
-        section: true,
+      select: {
+        id: true,
+        classId: true,
+        sectionId: true,
+        rollNumber: true,
+        schoolId: true,
+        class: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
       },
     });
 
@@ -386,13 +425,30 @@ export class DashboardService {
       where: { classId: student.classId },
       orderBy: { dueDate: 'desc' },
       take: 5,
-      include: { subject: true, teacher: { include: { user: true } } },
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        dueDate: true,
+        subject: { select: { id: true, name: true } },
+        teacher: {
+          select: {
+            id: true,
+            user: { select: { firstName: true, lastName: true } },
+          },
+        },
+      },
     });
 
     const attendanceRecords = await this.prisma.attendance.findMany({
       where: { studentId: student.id },
       orderBy: { date: 'desc' },
       take: 30,
+      select: {
+        id: true,
+        date: true,
+        status: true,
+      },
     });
 
     const presentDays = attendanceRecords.filter(
@@ -421,7 +477,17 @@ export class DashboardService {
         day: todayDay,
       },
       orderBy: { startTime: 'asc' },
-      include: { subject: true, teacher: { include: { user: true } } },
+      select: {
+        id: true,
+        startTime: true,
+        room: true,
+        subject: { select: { name: true } },
+        teacher: {
+          select: {
+            user: { select: { firstName: true, lastName: true } },
+          },
+        },
+      },
     });
 
     // Get relevant notices
@@ -432,6 +498,14 @@ export class DashboardService {
       },
       orderBy: { createdAt: 'desc' },
       take: 3,
+      select: {
+        id: true,
+        title: true,
+        content: true,
+        audience: true,
+        publishDate: true,
+        createdAt: true,
+      },
     });
 
     return {
@@ -458,28 +532,53 @@ export class DashboardService {
    * Get parent dashboard statistics
    */
   async getParentStats(userId: string, schoolId: string) {
+    return this.cache.getOrSet(
+      `dashboard:parent:${userId}`,
+      () => this.computeParentStats(userId, schoolId),
+      CACHE_TTL.DASHBOARD_SECONDS,
+    );
+  }
+
+  private async computeParentStats(userId: string, schoolId: string) {
     const parent = await this.prisma.parent.findUnique({
       where: { userId },
-      include: {
-        user: true,
-        school: true,
+      select: {
+        id: true,
+        schoolId: true,
+        fatherName: true,
+        motherName: true,
+        address: true,
+        user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
+        school: { select: { id: true, name: true, code: true } },
         students: {
-          include: {
-            user: true,
-            class: true,
-            section: true,
-            fees: true,
+          select: {
+            id: true,
+            rollNumber: true,
+            classId: true,
+            sectionId: true,
+            gender: true,
+            dob: true,
+            user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
+            class: { select: { id: true, name: true } },
+            section: { select: { id: true, name: true } },
+            fees: {
+              select: { id: true, amount: true, status: true, dueDate: true },
+              take: 20,
+              orderBy: { dueDate: 'desc' },
+            },
             attendance: {
+              select: { id: true, date: true, status: true },
               orderBy: { date: 'desc' },
               take: 30,
             },
             exams: {
-              include: {
-                exam: true,
+              select: {
+                id: true,
+                examId: true,
+                marks: true,
+                exam: { select: { id: true, name: true, type: true, date: true, totalMarks: true, passingMarks: true } },
               },
-              orderBy: {
-                exam: { date: 'desc' },
-              },
+              orderBy: { exam: { date: 'desc' } },
               take: 10,
             },
           },
@@ -497,7 +596,16 @@ export class DashboardService {
       },
       orderBy: { dueDate: 'asc' },
       take: 10,
-      include: { class: true, subject: true },
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        dueDate: true,
+        createdAt: true,
+        classId: true,
+        class: { select: { name: true } },
+        subject: { select: { name: true } },
+      },
     });
 
     // Get school notices
@@ -509,6 +617,13 @@ export class DashboardService {
       },
       orderBy: { publishDate: 'desc' },
       take: 5,
+      select: {
+        id: true,
+        title: true,
+        content: true,
+        audience: true,
+        publishDate: true,
+      },
     });
 
     const childrenData = parent.students.map((child) => {
@@ -589,7 +704,7 @@ export class DashboardService {
           subject: h.subject.name,
           class: h.class.name,
         })),
-        avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${child.user.firstName}`,
+        avatar: `https://api.dicebear.com/7.x/avataaars/webp?seed=${child.user.firstName}&size=96`,
       };
     });
 
@@ -637,6 +752,14 @@ export class DashboardService {
    * Get super admin global statistics
    */
   async getSuperAdminStats() {
+    return this.cache.getOrSet(
+      'dashboard:super-admin',
+      () => this.computeSuperAdminStats(),
+      CACHE_TTL.DASHBOARD_SECONDS,
+    );
+  }
+
+  private async computeSuperAdminStats() {
     const totalSchools = await this.prisma.school.count();
     const totalStudents = await this.prisma.student.count();
     const totalTeachers = await this.prisma.teacher.count();
@@ -645,7 +768,14 @@ export class DashboardService {
     const recentSchools = await this.prisma.school.findMany({
       orderBy: { createdAt: 'desc' },
       take: 5,
-      include: {
+      select: {
+        id: true,
+        name: true,
+        code: true,
+        address: true,
+        phone: true,
+        email: true,
+        createdAt: true,
         users: {
           where: { role: Role.SCHOOL_ADMIN },
           select: { firstName: true, lastName: true, email: true, phone: true },
@@ -662,8 +792,10 @@ export class DashboardService {
       },
     });
 
-    // Real Registration Trends from User records
+    const trendCutoff = new Date(new Date().getFullYear() - 1, 0, 1);
+    // Real Registration Trends from User records (scoped to recent trend window)
     const users = await this.prisma.user.findMany({
+      where: { createdAt: { gte: trendCutoff } },
       select: {
         id: true,
         role: true,

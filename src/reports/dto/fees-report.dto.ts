@@ -1,8 +1,9 @@
 import { IsOptional, IsUUID, IsDateString, IsEnum } from 'class-validator';
 import { Type } from 'class-transformer';
 import { FeeStatus } from '@prisma/client';
+import { PaginationDto } from '../../common/utils/pagination.dto';
 
-export class FeesReportDto {
+export class FeesReportDto extends PaginationDto {
   @IsOptional()
   @IsUUID()
   @Type(() => String)

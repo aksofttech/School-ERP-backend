@@ -4,6 +4,10 @@ import { ValidationPipe, INestApplication } from '@nestjs/common';
 import { AppModule } from './app.module';
 import { join } from 'path';
 import * as express from 'express';
+import { getOrCreateUploadThumbnail } from './common/utils/image-processor';
+import { createCompressionMiddleware } from './common/middleware/compression.middleware';
+import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+import { AppLogger } from './common/logger';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const cookieParser = require('cookie-parser');
 
@@ -11,10 +15,53 @@ let cachedApp: INestApplication;
 
 async function bootstrap(): Promise<INestApplication> {
   if (!cachedApp) {
-    const app = await NestFactory.create(AppModule);
+    const app = await NestFactory.create(AppModule, {
+      bufferLogs: true,
+    });
+    app.useLogger(new AppLogger('NestApplication'));
+    app.useGlobalFilters(new AllExceptionsFilter());
+
+    // Trust reverse proxy headers (ALB / Nginx / Vercel / Cloudflare) for HTTPS detection
+    const expressApp = app.getHttpAdapter().getInstance();
+    if (typeof expressApp?.set === 'function') {
+      expressApp.set('trust proxy', 1);
+      expressApp.disable('x-powered-by');
+    }
+
+    // Security headers & Production HTTP -> HTTPS redirect
+    app.use((req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (
+        process.env.NODE_ENV === 'production' &&
+        process.env.ENFORCE_HTTPS !== 'false'
+      ) {
+        const proto = req.headers['x-forwarded-proto'];
+        const isHttps =
+          req.secure ||
+          (typeof proto === 'string' && proto.split(',')[0].trim() === 'https');
+        if (!isHttps && req.headers.host) {
+          return res.redirect(301, `https://${req.headers.host}${req.originalUrl}`);
+        }
+      }
+
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('X-XSS-Protection', '1; mode=block');
+      res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+      res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+      if (process.env.NODE_ENV === 'production') {
+        res.setHeader(
+          'Strict-Transport-Security',
+          'max-age=31536000; includeSubDomains',
+        );
+      }
+      next();
+    });
 
     // Enable cookie-parser for HTTP-Only cookie authentication
     app.use(cookieParser());
+
+    // Enable Brotli & Gzip response compression
+    app.use(createCompressionMiddleware({ threshold: 1024 }));
 
     app.useGlobalPipes(
       new ValidationPipe({
@@ -39,8 +86,36 @@ async function bootstrap(): Promise<INestApplication> {
       credentials: true, // Required for cross-domain cookie transmission
     });
 
-    // Serve static files from the 'uploads' directory
-    app.use('/uploads', express.static(join(process.cwd(), 'uploads')));
+    // On-demand cached WebP thumbnail endpoint for local uploaded images
+    app.use('/uploads/thumbnail', async (req: express.Request, res: express.Response) => {
+      const src = typeof req.query.src === 'string' ? req.query.src : '';
+      const width = Number(req.query.w) || 120;
+      const height = Number(req.query.h) || 120;
+
+      if (!src) {
+        return res.status(400).json({ message: 'Missing src query parameter' });
+      }
+
+      try {
+        const thumbPath = await getOrCreateUploadThumbnail(src, width, height);
+        if (!thumbPath) {
+          return res.status(404).json({ message: 'Thumbnail source not found' });
+        }
+        res.setHeader('Content-Type', 'image/webp');
+        res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+        return res.sendFile(thumbPath);
+      } catch {
+        return res.status(500).json({ message: 'Failed to generate thumbnail' });
+      }
+    });
+
+    // Serve static files from the 'uploads' directory with long-lived browser caching
+    app.use(
+      '/uploads',
+      express.static(join(process.cwd(), 'uploads'), {
+        maxAge: '7d',
+      }),
+    );
 
     await app.init();
     cachedApp = app;

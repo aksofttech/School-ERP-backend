@@ -8,11 +8,12 @@ import { PrismaService } from '../prisma/prisma.service';
 import { UploadDocumentDto, DocumentType } from './dto/upload-document.dto';
 import { UpdateDocumentDto } from './dto/update-document.dto';
 import { ListDocumentsDto } from './dto/list-documents.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { isImageFile, processImageToWebP } from '../common/utils/image-processor';
 
 @Injectable()
 export class DocumentsService {
@@ -78,30 +79,53 @@ export class DocumentsService {
     }
 
     // Generate local filename
-    const localFileName = this.generateFilePath(studentId, fileName);
     const uploadDir = path.join(process.cwd(), 'uploads', 'documents');
+    const thumbDir = path.join(process.cwd(), 'uploads', 'thumbnails');
 
-    // Ensure directory exists
+    // Ensure directories exist
     if (!fs.existsSync(uploadDir)) {
       fs.mkdirSync(uploadDir, { recursive: true });
     }
 
-    const filePath = path.join(uploadDir, localFileName);
+    let finalFileName = fileName;
+    let finalFileType = fileType;
+    let finalSize = file.size;
+    let localFileName = this.generateFilePath(studentId, fileName);
+    let thumbnailUrl: string | null = null;
 
-    // Write file to disk
-    fs.writeFileSync(filePath, file.buffer);
+    if (isImageFile(fileName, file?.mimetype || fileType)) {
+      const processed = await processImageToWebP(file.buffer, localFileName);
+      localFileName = processed.webpFileName;
+      finalFileName = fileName.replace(/\.[^/.]+$/, '') + '.webp';
+      finalFileType = 'image/webp';
+      finalSize = processed.size;
+
+      if (!fs.existsSync(thumbDir)) {
+        fs.mkdirSync(thumbDir, { recursive: true });
+      }
+
+      fs.writeFileSync(path.join(uploadDir, localFileName), processed.webpBuffer);
+      fs.writeFileSync(
+        path.join(thumbDir, processed.thumbnailFileName),
+        processed.thumbnailBuffer,
+      );
+      thumbnailUrl = `/uploads/thumbnails/${processed.thumbnailFileName}`;
+    } else {
+      const filePath = path.join(uploadDir, localFileName);
+      fs.writeFileSync(filePath, file.buffer);
+    }
 
     // Save to database
     const document = await this.prisma.document.create({
       data: {
         studentId,
-        fileName,
-        fileType,
+        fileName: finalFileName,
+        fileType: finalFileType,
         documentType,
         description: description || null,
         s3Key: localFileName,
         s3Url: `/uploads/documents/${localFileName}`,
-        fileSize: file.size,
+        fileSize: finalSize,
         uploadedBy: currentUser.userId,
         schoolId: currentUser.schoolId,
       },
@@ -127,7 +151,10 @@ export class DocumentsService {
       },
     });
 
-    return document;
+    return {
+      ...document,
+      thumbnailUrl,
+    };
   }
 
   /**
@@ -323,11 +350,15 @@ export class DocumentsService {
   async getStudentDocuments(
     studentId: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
+    paginationDto?: PaginationDto,
   ) {
     // Verify student exists
     const student = await this.prisma.student.findUnique({
       where: { id: studentId },
-      include: {
+      select: {
+        id: true,
+        rollNumber: true,
+        schoolId: true,
         user: {
           select: {
             id: true,
@@ -346,6 +377,7 @@ export class DocumentsService {
     if (currentUser.role === Role.STUDENT) {
       const currentStudent = await this.prisma.student.findFirst({
         where: { userId: currentUser.userId },
+        select: { id: true },
       });
 
       if (!currentStudent || currentStudent.id !== studentId) {
@@ -356,7 +388,7 @@ export class DocumentsService {
     } else if (currentUser.role === Role.PARENT) {
       const parent = await this.prisma.parent.findFirst({
         where: { userId: currentUser.userId },
-        include: { students: true },
+        select: { students: { select: { id: true } } },
       });
 
       if (!parent) {
@@ -380,22 +412,54 @@ export class DocumentsService {
       }
     }
 
-    // Fetch documents from database
-    const documents = await this.prisma.document.findMany({
-      where: {
-        studentId,
-        schoolId: currentUser.schoolId,
-      },
-      include: {
-        uploadedByUser: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
+    const where = {
+      studentId,
+      ...(currentUser.schoolId ? { schoolId: currentUser.schoolId } : {}),
+    };
+
+    const [documents, total] = await Promise.all([
+      this.prisma.document.findMany({
+        where,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          fileName: true,
+          fileType: true,
+          s3Key: true,
+          s3Url: true,
+          fileSize: true,
+          documentType: true,
+          description: true,
+          studentId: true,
+          createdAt: true,
+          uploadedByUser: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+            },
           },
         },
-      },
-      orderBy: { createdAt: 'desc' },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.document.count({ where }),
+    ]);
+
+    const enrichedDocuments = documents.map((doc) => {
+      if (isImageFile(doc.fileName, doc.fileType) && doc.s3Url) {
+        const thumbName = doc.s3Key ? `thumb_${doc.s3Key.replace(/\.[^/.]+$/, '')}.webp` : null;
+        const thumbDiskPath = thumbName
+          ? path.join(process.cwd(), 'uploads', 'thumbnails', thumbName)
+          : null;
+        const thumbnailUrl =
+          thumbDiskPath && fs.existsSync(thumbDiskPath)
+            ? `/uploads/thumbnails/${thumbName}`
+            : `/uploads/thumbnail?src=${encodeURIComponent(doc.s3Url)}&w=160&h=160`;
+        return { ...doc, thumbnailUrl };
+      }
+      return { ...doc, thumbnailUrl: null };
     });
 
     return {
@@ -404,8 +468,15 @@ export class DocumentsService {
         name: `${student.user.firstName} ${student.user.lastName}`,
         rollNumber: student.rollNumber,
       },
-      documents,
-      total: documents.length,
+      documents: enrichedDocuments,
+      data: enrichedDocuments,
+      total,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
     };
   }
 

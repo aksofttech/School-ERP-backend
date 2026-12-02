@@ -6,11 +6,15 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { ensureUniqueUserPhone } from '../common/utils/business-validation';
 import { CreateTeacherDto } from './dto/create-teacher.dto';
 import { UpdateTeacherDto } from './dto/update-teacher.dto';
 import { AssignSubjectsDto } from './dto/assign-subjects.dto';
 import { ListTeachersDto } from './dto/list-teachers.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import {
+  PaginatedResult,
+  normalizePagination,
+} from '../common/utils/pagination.dto';
 import * as bcrypt from 'bcrypt';
 import { Role } from '@prisma/client';
 
@@ -55,6 +59,8 @@ export class TeachersService {
     if (existingUser) {
       throw new ConflictException('User with this email already exists');
     }
+
+    await ensureUniqueUserPhone(this.prisma, phone, undefined, 'Teacher');
 
     // Validate subjects if provided
     if (subjectIds && subjectIds.length > 0) {
@@ -194,8 +200,8 @@ export class TeachersService {
       );
     }
 
-    const { page = 1, limit = 10, search } = listTeachersDto;
-    const skip = (page - 1) * limit;
+    const { search } = listTeachersDto;
+    const { page, limit, skip } = normalizePagination(listTeachersDto, 10);
 
     const where: any = {
       schoolId: currentUser.schoolId,
@@ -214,7 +220,13 @@ export class TeachersService {
         where,
         skip,
         take: limit,
-        include: {
+        select: {
+          id: true,
+          qualification: true,
+          experience: true,
+          userId: true,
+          schoolId: true,
+          createdAt: true,
           user: {
             select: {
               id: true,
@@ -371,6 +383,15 @@ export class TeachersService {
     }
 
     // Update user info if provided
+    if (updateTeacherDto.phone) {
+      await ensureUniqueUserPhone(
+        this.prisma,
+        updateTeacherDto.phone,
+        teacher.userId,
+        'Teacher',
+      );
+    }
+
     if (
       updateTeacherDto.firstName ||
       updateTeacherDto.lastName ||

@@ -103,6 +103,12 @@ model User {
 
   notifications    Notification[]
   staffPayments    StaffPayment[]
+
+  @@index([schoolId])
+  @@index([schoolId, role, isActive])
+  @@index([role, createdAt])
+  @@index([resetToken])
+  @@index([createdAt])
 }
 
 
@@ -121,6 +127,8 @@ model Notification {
   createdAt DateTime @default(now())
 
   @@index([schoolId])
+  @@index([userId, isRead, createdAt])
+  @@index([userId, createdAt])
 }
 
 model School {
@@ -146,6 +154,9 @@ model School {
 
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
+
+  @@index([createdAt])
+  @@index([name])
 }
 
 //////////////////// USERS ////////////////////
@@ -178,6 +189,10 @@ model Student {
 
   @@index([schoolId])
   @@index([classId])
+  @@index([sectionId])
+  @@index([schoolId, classId, sectionId])
+  @@index([schoolId, rollNumber])
+  @@index([createdAt])
 }
 
 model Teacher {
@@ -196,6 +211,9 @@ model Teacher {
   homeworks  Homework[]
 
   createdAt DateTime @default(now())
+
+  @@index([schoolId])
+  @@index([schoolId, createdAt])
 }
 
 model Parent {
@@ -214,6 +232,9 @@ model Parent {
   students Student[]
 
   createdAt DateTime @default(now())
+
+  @@index([schoolId])
+  @@index([schoolId, createdAt])
 }
 
 //////////////////// ACADEMICS ////////////////////
@@ -232,6 +253,9 @@ model Class {
   announcements Announcement[]
 
   createdAt DateTime @default(now())
+
+  @@index([schoolId])
+  @@index([schoolId, name])
 }
 
 model Section {
@@ -246,6 +270,10 @@ model Section {
   createdAt DateTime @default(now())
   School    School?  @relation(fields: [schoolId], references: [id])
   schoolId  String?
+
+  @@index([classId])
+  @@index([schoolId])
+  @@index([classId, name])
 }
 
 model Subject {
@@ -263,6 +291,11 @@ model Subject {
   homeworks  Homework[]
 
   createdAt DateTime @default(now())
+
+  @@index([schoolId])
+  @@index([teacherId])
+  @@index([schoolId, code])
+  @@index([schoolId, name])
 }
 
 //////////////////// TIMETABLE ////////////////////
@@ -296,6 +329,10 @@ model Timetable {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([classId, day, startTime])
+  @@index([teacherId, day, startTime])
+  @@index([subjectId])
 }
 
 //////////////////// HOMEWORK ////////////////////
@@ -318,6 +355,11 @@ model Homework {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([classId, dueDate])
+  @@index([teacherId, dueDate])
+  @@index([subjectId])
+  @@index([dueDate])
 }
 
 model Attendance {
@@ -329,6 +371,9 @@ model Attendance {
   student   Student @relation(fields: [studentId], references: [id])
 
   createdAt DateTime @default(now())
+
+  @@index([studentId, date])
+  @@index([date, status])
 }
 
 model Exam {
@@ -345,6 +390,10 @@ model Exam {
   results ExamResult[]
 
   createdAt DateTime @default(now())
+
+  @@index([classId, date])
+  @@index([type])
+  @@index([date])
 }
 
 model ExamResult {
@@ -356,6 +405,9 @@ model ExamResult {
 
   studentId String
   student   Student @relation(fields: [studentId], references: [id])
+
+  @@index([examId, studentId])
+  @@index([studentId])
 }
 
 model Fee {
@@ -369,6 +421,11 @@ model Fee {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([studentId, dueDate])
+  @@index([status, dueDate])
+  @@index([studentId, status])
+  @@index([dueDate])
 }
 
 model Notice {
@@ -386,6 +443,9 @@ model Notice {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([schoolId, audience, status, createdAt])
+  @@index([schoolId, publishDate])
 }
 
 model Announcement {
@@ -406,6 +466,10 @@ model Announcement {
 
   authorId   String
   authorName String
+
+  @@index([classId, createdAt])
+  @@index([allSchool, createdAt])
+  @@index([authorId])
 }
 
 model Book {
@@ -416,6 +480,10 @@ model Book {
   publisher String?
   quantity  Int     @default(1)
   category  String?
+
+  @@index([title])
+  @@index([category])
+  @@index([isbn])
 }
 
 model Vehicle {
@@ -428,6 +496,8 @@ model Vehicle {
 
   schoolId String
   school   School @relation(fields: [schoolId], references: [id])
+
+  @@index([schoolId, number])
 }
 
 model AuditLog {
@@ -439,6 +509,10 @@ model AuditLog {
   user   User   @relation(fields: [userId], references: [id])
 
   createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
 }
 
 model SystemLog {
@@ -447,6 +521,9 @@ model SystemLog {
   message String
 
   createdAt DateTime @default(now())
+
+  @@index([level, createdAt])
+  @@index([createdAt])
 }
 
 //////////////////// PLANS ////////////////////
@@ -461,6 +538,9 @@ model Plan {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([isActive, price])
+  @@index([name])
 }
 
 model Document {
@@ -484,6 +564,10 @@ model Document {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([studentId, documentType, createdAt])
+  @@index([schoolId, createdAt])
+  @@index([uploadedBy])
 }
 
 model License {
@@ -503,6 +587,9 @@ model License {
   createdAt  DateTime @default(now())
   updatedAt  DateTime @default(now())
 
+  @@index([plan])
+  @@index([status])
+  @@index([createdAt])
   @@map("licenses")
 }
 
@@ -530,4 +617,6 @@ model StaffPayment {
 
   @@index([schoolId])
   @@index([staffId])
+  @@index([schoolId, month, status])
+  @@index([schoolId, createdAt])
 }

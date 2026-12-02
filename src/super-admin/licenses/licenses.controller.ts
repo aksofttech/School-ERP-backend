@@ -10,6 +10,8 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { LicensesService } from './licenses.service';
+import { ListLicensesDto } from './dto/list-licenses.dto';
+import { CreateLicenseDto, UpdateLicenseDto } from './dto/manage-license.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { Role } from '@prisma/client';
@@ -21,11 +23,12 @@ export class LicensesController {
   constructor(private readonly licensesService: LicensesService) {}
 
   @Get()
-  findAll(
-    @Query('search') search?: string,
-    @Query('plan') plan?: string,
-  ) {
-    return this.licensesService.findAll(search, plan);
+  findAll(@Query() listLicensesDto: ListLicensesDto) {
+    return this.licensesService.findAll(
+      listLicensesDto.search,
+      listLicensesDto.plan,
+      listLicensesDto,
+    );
   }
 
   @Get('stats')
@@ -39,12 +42,12 @@ export class LicensesController {
   }
 
   @Post()
-  create(@Body() body: any) {
+  create(@Body() body: CreateLicenseDto) {
     return this.licensesService.create(body);
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() body: any) {
+  update(@Param('id') id: string, @Body() body: UpdateLicenseDto) {
     return this.licensesService.update(id, body);
   }
 

@@ -1,11 +1,14 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
 import { Role } from '@prisma/client';
 
 export interface ListPayrollParams {
   month?: string;
   status?: string;
   search?: string;
+  page?: number;
+  limit?: number;
 }
 
 export interface DisburseSalaryDto {
@@ -45,6 +48,7 @@ export class PayrollService {
     params: ListPayrollParams = {},
   ) {
     const schoolId = await this.getEffectiveSchoolId(currentUser);
+    const { page, limit, skip } = normalizePagination(params, 20);
 
     const whereClause: any = { schoolId };
 
@@ -56,125 +60,171 @@ export class PayrollService {
       whereClause.status = params.status.toUpperCase();
     }
 
-    // Fetch payments
-    const payments = await this.prisma.staffPayment.findMany({
-      where: whereClause,
-      include: {
-        staff: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            role: true,
-            phone: true,
-            teacher: {
-              select: {
-                qualification: true,
-                experience: true,
+    if (params.search && params.search.trim()) {
+      const q = params.search.trim();
+      whereClause.OR = [
+        { transactionId: { contains: q, mode: 'insensitive' } },
+        { remarks: { contains: q, mode: 'insensitive' } },
+        { staff: { firstName: { contains: q, mode: 'insensitive' } } },
+        { staff: { lastName: { contains: q, mode: 'insensitive' } } },
+        { staff: { email: { contains: q, mode: 'insensitive' } } },
+      ];
+    }
+
+    const statsWhere: any = {
+      schoolId,
+      ...(params.month && params.month !== 'all' ? { month: params.month } : {}),
+    };
+
+    const [payments, totalPayments, groupedStats, staffCount, allMonthsRaw] = await Promise.all([
+      this.prisma.staffPayment.findMany({
+        where: whereClause,
+        skip,
+        take: limit,
+        select: {
+          id: true,
+          basicSalary: true,
+          allowances: true,
+          deductions: true,
+          netSalary: true,
+          month: true,
+          paymentDate: true,
+          status: true,
+          paymentMethod: true,
+          transactionId: true,
+          remarks: true,
+          staffId: true,
+          schoolId: true,
+          createdAt: true,
+          updatedAt: true,
+          staff: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+              role: true,
+              phone: true,
+              teacher: {
+                select: {
+                  qualification: true,
+                  experience: true,
+                },
               },
             },
           },
         },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.staffPayment.count({ where: whereClause }),
+      this.prisma.staffPayment.groupBy({
+        by: ['status'],
+        where: statsWhere,
+        _sum: { netSalary: true },
+        _count: { _all: true },
+      }),
+      this.prisma.user.count({
+        where: {
+          schoolId,
+          role: { in: [Role.TEACHER, Role.SCHOOL_ADMIN] },
+        },
+      }),
+      this.prisma.staffPayment.findMany({
+        where: { schoolId },
+        select: { month: true },
+        distinct: ['month'],
+        orderBy: { createdAt: 'desc' },
+        take: 24,
+      }),
+    ]);
 
-    // In-memory filter for search term if provided
-    let filteredPayments = payments;
-    if (params.search && params.search.trim()) {
-      const q = params.search.toLowerCase().trim();
-      filteredPayments = payments.filter((p) => {
-        const staffName = `${p.staff.firstName} ${p.staff.lastName}`.toLowerCase();
-        const email = p.staff.email.toLowerCase();
-        const txn = (p.transactionId || '').toLowerCase();
-        const remarks = (p.remarks || '').toLowerCase();
-        return staffName.includes(q) || email.includes(q) || txn.includes(q) || remarks.includes(q);
-      });
+    let totalPaid = 0;
+    let totalPending = 0;
+    let paidCount = 0;
+    let pendingCount = 0;
+
+    for (const row of groupedStats) {
+      const amount = row._sum.netSalary || 0;
+      if (row.status === 'PAID') {
+        totalPaid += amount;
+        paidCount += row._count._all;
+      } else if (row.status === 'PENDING') {
+        totalPending += amount;
+        pendingCount += row._count._all;
+      }
     }
-
-    // Get all records for overall stats
-    const allRecordsForSchool = await this.prisma.staffPayment.findMany({
-      where: {
-        schoolId,
-        ...(params.month && params.month !== 'all' ? { month: params.month } : {}),
-      },
-    });
-
-    const totalPayroll = allRecordsForSchool.reduce((sum, p) => sum + p.netSalary, 0);
-    const paidRecords = allRecordsForSchool.filter((p) => p.status === 'PAID');
-    const pendingRecords = allRecordsForSchool.filter((p) => p.status === 'PENDING');
-
-    const totalPaid = paidRecords.reduce((sum, p) => sum + p.netSalary, 0);
-    const totalPending = pendingRecords.reduce((sum, p) => sum + p.netSalary, 0);
-
-    // Get all staff count for school
-    const staffCount = await this.prisma.user.count({
-      where: {
-        schoolId,
-        role: { in: [Role.TEACHER, Role.SCHOOL_ADMIN] },
-      },
-    });
-
-    // Get list of distinct months
-    const allMonthsRaw = await this.prisma.staffPayment.findMany({
-      where: { schoolId },
-      select: { month: true },
-      distinct: ['month'],
-      orderBy: { createdAt: 'desc' },
-    });
+    const totalPayroll = totalPaid + totalPending;
 
     const availableMonths = allMonthsRaw.map((m) => m.month);
 
     return {
-      payments: filteredPayments,
+      payments,
+      data: payments,
+      meta: {
+        page,
+        limit,
+        total: totalPayments,
+        totalPages: Math.ceil(totalPayments / limit),
+      },
       stats: {
         totalPayroll,
         totalPaid,
         totalPending,
-        paidCount: paidRecords.length,
-        pendingCount: pendingRecords.length,
+        paidCount,
+        pendingCount,
         totalStaff: staffCount,
       },
       availableMonths: availableMonths.length > 0 ? availableMonths : ['October 2026', 'September 2026'],
     };
   }
 
-  async getStaffList(currentUser: { userId: string; role: Role; schoolId?: string | null }) {
+  async getStaffList(
+    currentUser: { userId: string; role: Role; schoolId?: string | null },
+    paginationDto?: PaginationDto,
+  ) {
     const schoolId = await this.getEffectiveSchoolId(currentUser);
+    const { page, limit, skip } = normalizePagination(paginationDto, 50);
 
-    const staffMembers = await this.prisma.user.findMany({
-      where: {
-        schoolId,
-        role: { in: [Role.TEACHER, Role.SCHOOL_ADMIN] },
-      },
-      select: {
-        id: true,
-        firstName: true,
-        lastName: true,
-        email: true,
-        role: true,
-        phone: true,
-        teacher: {
-          select: {
-            qualification: true,
-            experience: true,
+    const where = {
+      schoolId,
+      role: { in: [Role.TEACHER, Role.SCHOOL_ADMIN] },
+    };
+
+    const [staffMembers, total] = await Promise.all([
+      this.prisma.user.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { firstName: 'asc' },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          role: true,
+          phone: true,
+          teacher: {
+            select: {
+              qualification: true,
+              experience: true,
+            },
+          },
+          staffPayments: {
+            take: 1,
+            orderBy: { createdAt: 'desc' },
+            select: {
+              basicSalary: true,
+              allowances: true,
+              deductions: true,
+              netSalary: true,
+            },
           },
         },
-        staffPayments: {
-          take: 1,
-          orderBy: { createdAt: 'desc' },
-          select: {
-            basicSalary: true,
-            allowances: true,
-            deductions: true,
-            netSalary: true,
-          },
-        },
-      },
-    });
+      }),
+      this.prisma.user.count({ where }),
+    ]);
 
-    return staffMembers.map((s) => {
+    const data = staffMembers.map((s) => {
       const lastPayment = s.staffPayments[0];
       return {
         id: s.id,
@@ -188,6 +238,16 @@ export class PayrollService {
         defaultDeductions: lastPayment?.deductions || 2000,
       };
     });
+
+    return {
+      data,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 
   async disburseOrSave(

@@ -12,6 +12,7 @@ import {
 import { ExamsService } from './exams.service';
 import { CreateExamDto } from './dto/create-exam.dto';
 import { UpdateExamDto } from './dto/update-exam.dto';
+import { ListExamsDto } from './dto/list-exams.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -34,14 +35,14 @@ export class ExamsController {
 
   @Get()
   @Roles(Role.SUPER_ADMIN, Role.SCHOOL_ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT)
-  findAll(@Query('classId') classId: string, @CurrentUser() user: any) {
+  findAll(@Query() listExamsDto: ListExamsDto, @CurrentUser() user: any) {
     return this.examsService.findAll(
       {
         userId: user.userId,
         role: user.role,
         schoolId: user.schoolId,
       },
-      classId,
+      listExamsDto,
     );
   }
 

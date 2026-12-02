@@ -6,11 +6,20 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { ensureUniqueUserPhone } from '../common/utils/business-validation';
+import {
+  assertStrongPassword,
+  ensurePasswordNotReused,
+  recordPasswordHistory,
+} from '../common/utils/password-policy';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { ListUsersDto } from './dto/list-users.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
-import { PaginatedResult } from '../common/utils/pagination.dto';
+import {
+  PaginatedResult,
+  normalizePagination,
+} from '../common/utils/pagination.dto';
 import * as bcrypt from 'bcrypt';
 import { Role } from '@prisma/client';
 
@@ -27,8 +36,8 @@ export class UsersService {
     listUsersDto: ListUsersDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
-    const { page = 1, limit = 10, role, schoolId } = listUsersDto;
-    const skip = (page - 1) * limit;
+    const { role, schoolId } = listUsersDto;
+    const { page, limit, skip } = normalizePagination(listUsersDto, 10);
 
     // Build where clause based on RBAC
     const where: any = {};
@@ -171,6 +180,8 @@ export class UsersService {
       throw new ConflictException('User with this email already exists');
     }
 
+    await ensureUniqueUserPhone(this.prisma, phone, undefined, 'User');
+
     // RBAC: SCHOOL_ADMIN can only create users for their school
     if (currentUser.role === Role.SCHOOL_ADMIN) {
       if (!currentUser.schoolId) {
@@ -210,6 +221,8 @@ export class UsersService {
       );
     }
 
+    assertStrongPassword(password);
+
     // Hash password
     const hashedPassword = await bcrypt.hash(password, 10);
 
@@ -244,6 +257,8 @@ export class UsersService {
         },
       },
     });
+
+    await recordPasswordHistory(this.prisma, user.id, hashedPassword);
 
     return user;
   }
@@ -284,6 +299,10 @@ export class UsersService {
       throw new ForbiddenException(
         'Only existing SUPER_ADMIN can be SUPER_ADMIN',
       );
+    }
+
+    if (updateUserDto.phone) {
+      await ensureUniqueUserPhone(this.prisma, updateUserDto.phone, id, 'User');
     }
 
     // SCHOOL_ADMIN cannot change schoolId
@@ -448,6 +467,14 @@ export class UsersService {
       );
     }
 
+    assertStrongPassword(resetPasswordDto.newPassword);
+    await ensurePasswordNotReused(
+      this.prisma,
+      user.id,
+      resetPasswordDto.newPassword,
+      user.password,
+    );
+
     // Hash new password
     const hashedPassword = await bcrypt.hash(resetPasswordDto.newPassword, 10);
 
@@ -455,6 +482,8 @@ export class UsersService {
       where: { id },
       data: { password: hashedPassword },
     });
+
+    await recordPasswordHistory(this.prisma, user.id, hashedPassword);
 
     return {
       message: 'Password has been reset successfully',
