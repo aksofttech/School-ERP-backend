@@ -1,3 +1,4 @@
+/// <reference types="jest" />
 import { INestApplication, Module, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { JwtService } from '@nestjs/jwt';
@@ -142,5 +143,40 @@ describe('App & Security Integration Flows (e2e)', () => {
 
     expect(blocked.body.statusCode).toBe(429);
     expect(blocked.headers['retry-after']).toBeDefined();
+  });
+
+  it('POST /auth/login pairs SameSite=None with Secure=true on HTTPS and uses SameSite=Lax on HTTP', async () => {
+    const hash = await bcrypt.hash('ValidPass@1', 4);
+    prismaStub.user.findUnique.mockResolvedValue({
+      id: 'user-e2e-cookie',
+      email: 'cookies@school.edu',
+      password: hash,
+      firstName: 'Aarav',
+      lastName: 'Sharma',
+      role: 'SCHOOL_ADMIN',
+      schoolId: 'school-1',
+      isActive: true,
+    });
+
+    const server = app.getHttpServer();
+
+    const httpsRes = await request(server)
+      .post('/auth/login')
+      .set('x-forwarded-proto', 'https')
+      .send({ email: 'cookies@school.edu', password: 'ValidPass@1' })
+      .expect(200);
+
+    const httpsCookies: string[] = httpsRes.headers['set-cookie'] as any;
+    expect(httpsCookies.some((c) => /token=/.test(c) && /HttpOnly/i.test(c) && /SameSite=None/i.test(c) && /Secure/i.test(c))).toBe(true);
+    expect(httpsCookies.some((c) => /refresh_token=/.test(c) && /HttpOnly/i.test(c) && /SameSite=None/i.test(c) && /Secure/i.test(c))).toBe(true);
+
+    const httpRes = await request(server)
+      .post('/auth/login')
+      .send({ email: 'cookies@school.edu', password: 'ValidPass@1' })
+      .expect(200);
+
+    const httpCookies: string[] = httpRes.headers['set-cookie'] as any;
+    expect(httpCookies.some((c) => /token=/.test(c) && /HttpOnly/i.test(c) && /SameSite=Lax/i.test(c))).toBe(true);
+    expect(httpCookies.every((c) => !/SameSite=None/i.test(c))).toBe(true);
   });
 });

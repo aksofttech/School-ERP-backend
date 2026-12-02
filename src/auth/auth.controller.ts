@@ -24,22 +24,42 @@ import {
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RateLimit, RateLimitGuard } from '../common/guards/rate-limit.guard';
 
-const isProductionCookie =
-  process.env.NODE_ENV === 'production' || process.env.COOKIE_SECURE === 'true';
+const ACCESS_COOKIE_MAX_AGE_MS = 30 * 60 * 1000; // 30 minutes
+const REFRESH_COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
-const ACCESS_COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: isProductionCookie,
-  sameSite: (isProductionCookie ? 'none' : 'lax') as 'none' | 'lax',
-  maxAge: 30 * 60 * 1000, // 30 minutes max-age matching 15-30m access token window
-};
+export function resolveAuthCookieOptions(req?: any, maxAge?: number) {
+  const forwardedProto = req?.headers?.['x-forwarded-proto'];
+  const isHttpsRequest =
+    Boolean(req?.secure) ||
+    (typeof forwardedProto === 'string' &&
+      forwardedProto.split(',')[0].trim().toLowerCase() === 'https');
 
-const REFRESH_COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: isProductionCookie,
-  sameSite: (isProductionCookie ? 'none' : 'lax') as 'none' | 'lax',
-  maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-};
+  const isSecureContext =
+    process.env.NODE_ENV === 'production' ||
+    process.env.COOKIE_SECURE === 'true' ||
+    isHttpsRequest;
+
+  const configuredSameSite = process.env.COOKIE_SAME_SITE?.toLowerCase();
+  const sameSite: 'none' | 'lax' | 'strict' =
+    configuredSameSite === 'none' ||
+    configuredSameSite === 'lax' ||
+    configuredSameSite === 'strict'
+      ? configuredSameSite
+      : isSecureContext
+        ? 'none'
+        : 'lax';
+
+  // Browsers reject SameSite=None cookies unless Secure=true is also set
+  const secure = sameSite === 'none' ? true : isSecureContext;
+
+  return {
+    httpOnly: true,
+    secure,
+    sameSite,
+    path: '/',
+    ...(maxAge !== undefined ? { maxAge } : {}),
+  };
+}
 
 @Controller('auth')
 export class AuthController {
@@ -63,11 +83,20 @@ export class AuthController {
   async login(
     @Body() loginDto: LoginDto,
     @Res({ passthrough: true }) res: Response,
+    @Request() req?: any,
   ) {
     const result = await this.authService.login(loginDto);
 
-    res.cookie('token', result.access_token, ACCESS_COOKIE_OPTIONS);
-    res.cookie('refresh_token', result.refresh_token, REFRESH_COOKIE_OPTIONS);
+    res.cookie(
+      'token',
+      result.access_token,
+      resolveAuthCookieOptions(req, ACCESS_COOKIE_MAX_AGE_MS),
+    );
+    res.cookie(
+      'refresh_token',
+      result.refresh_token,
+      resolveAuthCookieOptions(req, REFRESH_COOKIE_MAX_AGE_MS),
+    );
 
     return {
       message: 'Login successful',
@@ -84,11 +113,7 @@ export class AuthController {
     if (req?.user?.userId) {
       await this.authService.logout(req.user.userId);
     }
-    const clearOpts = {
-      httpOnly: true,
-      secure: isProductionCookie,
-      sameSite: (isProductionCookie ? 'none' : 'lax') as 'none' | 'lax',
-    };
+    const clearOpts = resolveAuthCookieOptions(req);
     res.clearCookie('token', clearOpts);
     res.clearCookie('refresh_token', clearOpts);
     return { message: 'Logged out successfully' };
@@ -103,8 +128,16 @@ export class AuthController {
       req.body?.refresh_token ||
       req.cookies?.['token'];
     const tokens = await this.authService.refreshToken(token);
-    res.cookie('token', tokens.access_token, ACCESS_COOKIE_OPTIONS);
-    res.cookie('refresh_token', tokens.refresh_token, REFRESH_COOKIE_OPTIONS);
+    res.cookie(
+      'token',
+      tokens.access_token,
+      resolveAuthCookieOptions(req, ACCESS_COOKIE_MAX_AGE_MS),
+    );
+    res.cookie(
+      'refresh_token',
+      tokens.refresh_token,
+      resolveAuthCookieOptions(req, REFRESH_COOKIE_MAX_AGE_MS),
+    );
     return { message: 'Session refreshed successfully' };
   }
 
