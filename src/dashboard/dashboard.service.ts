@@ -5,6 +5,19 @@ import { R2StorageService } from '../common/storage/r2-storage.service';
 import { loadHomeworkAttachmentsMap } from '../common/utils/homework-attachments.util';
 import { Role, AttendanceStatus, FeeStatus, DayOfWeek, NoticeAudience, NoticeStatus } from '@prisma/client';
 
+function dedupeBy<T>(items: T[], keyFn: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  const result: T[] = [];
+  for (const item of items) {
+    const key = keyFn(item);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(item);
+    }
+  }
+  return result;
+}
+
 @Injectable()
 export class DashboardService {
   constructor(
@@ -349,9 +362,21 @@ export class DashboardService {
       },
     });
 
+    const uniqueHomework = dedupeBy(
+      upcomingHomework,
+      (h) => `${h.classId}-${h.title}`.toLowerCase(),
+    );
+    const uniqueSchedule = dedupeBy(
+      todaySchedule,
+      (s) => `${s.day}-${s.startTime}-${s.endTime}-${s.class?.name}-${s.subject?.name}`,
+    );
+    const uniqueTeacherNotices = dedupeBy(recentNotices, (n) =>
+      String(n.title || '').trim().toLowerCase(),
+    );
+
     const teacherHwAttMap = await loadHomeworkAttachmentsMap(
       this.prisma,
-      upcomingHomework.map((h) => h.id),
+      uniqueHomework.map((h) => h.id),
       this.r2Storage,
     );
 
@@ -368,9 +393,9 @@ export class DashboardService {
         totalStudents,
         attendanceRate,
         rating: '4.9/5',
-        todayLecturesCount: todaySchedule.length,
+        todayLecturesCount: uniqueSchedule.length,
       },
-      todaySchedule: todaySchedule.map((s) => ({
+      todaySchedule: uniqueSchedule.map((s) => ({
         id: s.id,
         day: s.day,
         startTime: s.startTime,
@@ -379,7 +404,7 @@ export class DashboardService {
         subject: s.subject.name,
         room: s.room || 'Room 102',
       })),
-      upcomingHomework: upcomingHomework.map((h) => {
+      upcomingHomework: uniqueHomework.map((h) => {
         const attachments = teacherHwAttMap.get(h.id) || [];
         return {
           id: h.id,
@@ -394,7 +419,7 @@ export class DashboardService {
         };
       }),
       gradeAnalytics,
-      recentNotices: recentNotices.map((n) => ({
+      recentNotices: uniqueTeacherNotices.map((n) => ({
         id: n.id,
         title: n.title,
         date: n.publishDate,
@@ -635,9 +660,15 @@ export class DashboardService {
       },
     });
 
+    const uniqueChildren = dedupeBy(parent.students, (s) => s.id);
+    const uniqueHomeworkTasks = dedupeBy(
+      homeworkTasks,
+      (h) => `${h.classId}-${h.title}`.toLowerCase(),
+    );
+
     const parentHwAttMap = await loadHomeworkAttachmentsMap(
       this.prisma,
-      homeworkTasks.map((h) => h.id),
+      uniqueHomeworkTasks.map((h) => h.id),
       this.r2Storage,
     );
 
@@ -658,8 +689,11 @@ export class DashboardService {
         publishDate: true,
       },
     });
+    const uniqueParentNotices = dedupeBy(recentNotices, (n) =>
+      String(n.title || '').trim().toLowerCase(),
+    );
 
-    const childrenData = parent.students.map((child) => {
+    const childrenData = uniqueChildren.map((child) => {
       const pendingFees = child.fees
         .filter((f) => f.status === FeeStatus.PENDING || f.status === FeeStatus.OVERDUE)
         .reduce((sum, fee) => sum + fee.amount, 0);
@@ -769,7 +803,7 @@ export class DashboardService {
       averageAttendanceRate: childrenData.length > 0
         ? Math.round(childrenData.reduce((sum, c) => sum + c.attendanceRate, 0) / childrenData.length)
         : 0,
-      recentActivities: homeworkTasks.map((act) => {
+      recentActivities: uniqueHomeworkTasks.map((act) => {
         const attachments = parentHwAttMap.get(act.id) || [];
         return {
           id: act.id,
@@ -782,7 +816,7 @@ export class DashboardService {
           attachmentUrl: attachments[0]?.url || null,
         };
       }),
-      recentNotices: recentNotices.map((n) => ({
+      recentNotices: uniqueParentNotices.map((n) => ({
         id: n.id,
         title: n.title,
         content: n.content,
