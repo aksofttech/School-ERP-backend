@@ -36,7 +36,7 @@ export class UsersService {
     listUsersDto: ListUsersDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ): Promise<PaginatedResult<any>> {
-    const { role, schoolId } = listUsersDto;
+    const { role, schoolId, staffOnly } = listUsersDto;
     const { page, limit, skip } = normalizePagination(listUsersDto, 10);
 
     // Build where clause based on RBAC
@@ -57,8 +57,17 @@ export class UsersService {
       where.schoolId = schoolId;
     }
 
-    // Filter by role if provided
-    if (role) {
+    // Exclude Student and Parent accounts when staffOnly is requested
+    const allowedStaffRoles: Role[] = [Role.TEACHER, Role.SCHOOL_ADMIN];
+    if (staffOnly) {
+      if (role) {
+        where.role = allowedStaffRoles.includes(role)
+          ? role
+          : { in: [] as Role[] };
+      } else {
+        where.role = { in: allowedStaffRoles };
+      }
+    } else if (role) {
       where.role = role;
     }
 

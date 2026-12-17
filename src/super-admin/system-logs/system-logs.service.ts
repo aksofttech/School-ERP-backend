@@ -1,5 +1,6 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { R2StorageService } from '../../common/storage/r2-storage.service';
 import {
   PaginationDto,
   PaginatedResult,
@@ -8,7 +9,10 @@ import {
 
 @Injectable()
 export class SystemLogsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly r2Storage?: R2StorageService,
+  ) {}
 
   async findAll(paginationDto: PaginationDto): Promise<PaginatedResult<any>> {
     const { page, limit, skip } = normalizePagination(paginationDto, 20);
@@ -109,6 +113,14 @@ export class SystemLogsService {
 
     const totalSchools = await this.prisma.school.count();
     const totalUsers = await this.prisma.user.count();
+    const storageCheck = this.r2Storage
+      ? await this.r2Storage.ping()
+      : {
+          connected: false,
+          latencyMs: 0,
+          detail: 'Local / Uploads storage accessible',
+        };
+    const r2Configured = Boolean(this.r2Storage?.isEnabled());
 
     return {
       status: 'OPERATIONAL',
@@ -163,8 +175,8 @@ export class SystemLogsService {
         },
         {
           name: 'File Storage Gateway',
-          status: 'PASS',
-          detail: 'Local / Uploads storage accessible',
+          status: r2Configured ? (storageCheck.connected ? 'PASS' : 'WARN') : 'PASS',
+          detail: storageCheck.detail,
         },
       ],
       timestamp: new Date().toISOString(),

@@ -4,8 +4,12 @@ import {
   ConflictException,
   ForbiddenException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { R2StorageService } from '../common/storage/r2-storage.service';
+import { isImageFile } from '../common/utils/image-processor';
+import * as path from 'path';
 import { CreateStudentDto } from './dto/create-student.dto';
 import { UpdateStudentDto } from './dto/update-student.dto';
 import { ListStudentsDto } from './dto/list-students.dto';
@@ -29,6 +33,7 @@ export class StudentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly cache: RedisCacheService,
+    @Optional() private readonly r2Storage?: R2StorageService,
   ) {}
 
   /**
@@ -805,7 +810,7 @@ export class StudentsService {
     const { page, limit, skip } = normalizePagination(paginationDto, 10);
     const where = { studentId: id };
 
-    const [data, total] = await Promise.all([
+    const [rawData, total] = await Promise.all([
       this.prisma.document.findMany({
         where,
         skip,
@@ -835,6 +840,33 @@ export class StudentsService {
       }),
       this.prisma.document.count({ where }),
     ]);
+
+    const data = await Promise.all(
+      rawData.map(async (doc) => {
+        if (
+          this.r2Storage?.isEnabled() &&
+          doc.s3Key &&
+          this.r2Storage.isStructuredObjectKey(doc.s3Key)
+        ) {
+          const resolvedUrl =
+            (await this.r2Storage.resolveAccessibleUrl(doc.s3Key, {
+              inline: true,
+              contentType: doc.fileType,
+            })) || doc.s3Url;
+          let thumbnailUrl: string | null = null;
+          if (isImageFile(doc.fileName, doc.fileType)) {
+            const base = path.basename(doc.s3Key).replace(/\.[^/.]+$/, '');
+            const thumbKey = `schools/${doc.schoolId.replace(/[^a-zA-Z0-9_-]/g, '')}/thumbnails/thumb_${base}.webp`;
+            thumbnailUrl = await this.r2Storage.resolveAccessibleUrl(thumbKey, {
+              inline: true,
+              contentType: 'image/webp',
+            });
+          }
+          return { ...doc, s3Url: resolvedUrl, thumbnailUrl };
+        }
+        return doc;
+      }),
+    );
 
     return {
       data,

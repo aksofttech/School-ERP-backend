@@ -3,17 +3,100 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateHomeworkDto } from './dto/create-homework.dto';
 import { UpdateHomeworkDto } from './dto/update-homework.dto';
 import { ListHomeworkDto } from './dto/list-homework.dto';
 import { PaginatedResult, PaginationDto, normalizePagination } from '../common/utils/pagination.dto';
+import { R2StorageService } from '../common/storage/r2-storage.service';
+import { validateUploadedFile } from '../common/utils/file-validation';
+import {
+  getUploadsRoot,
+  isImageFile,
+  processImageToWebP,
+} from '../common/utils/image-processor';
+import {
+  HomeworkAttachmentRecord,
+  deleteHomeworkAttachmentStorage,
+  enrichHomeworksWithAttachments,
+  loadRawHomeworkAttachmentsMap,
+  resolveHomeworkAttachmentView,
+  resolveLocalUploadAbsolutePath,
+  saveHomeworkAttachmentsRecord,
+} from '../common/utils/homework-attachments.util';
 import { Role } from '@prisma/client';
+import { randomBytes } from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
+
+function sanitizeSegment(value: string): string {
+  return String(value || 'default').replace(/[^a-zA-Z0-9_-]/g, '');
+}
 
 @Injectable()
 export class HomeworkService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly r2Storage?: R2StorageService,
+  ) {}
+
+  private async attachHomeworkFiles<T extends { id: string }>(items: T[]) {
+    return enrichHomeworksWithAttachments(this.prisma, items, this.r2Storage);
+  }
+
+  private async verifyManageableHomework(
+    homeworkId: string,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+  ) {
+    const isTeacher = currentUser.role === Role.TEACHER;
+    const isAdmin =
+      currentUser.role === Role.SCHOOL_ADMIN ||
+      currentUser.role === Role.SUPER_ADMIN;
+
+    if (!isTeacher && !isAdmin) {
+      throw new ForbiddenException('Only TEACHER or ADMIN can manage homework');
+    }
+
+    if (!currentUser.schoolId) {
+      throw new ForbiddenException('User must be associated with a school');
+    }
+
+    let teacherId: string | null = null;
+    if (isTeacher) {
+      const teacher = await this.prisma.teacher.findFirst({
+        where: { userId: currentUser.userId },
+      });
+      if (!teacher) {
+        throw new NotFoundException('Teacher profile not found');
+      }
+      teacherId = teacher.id;
+    }
+
+    const homework = await this.prisma.homework.findUnique({
+      where: { id: homeworkId },
+      include: { class: { select: { id: true, schoolId: true } } },
+    });
+
+    if (!homework) {
+      throw new NotFoundException(`Homework with ID ${homeworkId} not found`);
+    }
+
+    if (homework.class.schoolId !== currentUser.schoolId) {
+      throw new ForbiddenException(
+        'Access denied. Homework belongs to another school',
+      );
+    }
+
+    if (isTeacher && homework.teacherId !== teacherId) {
+      throw new ForbiddenException(
+        'Access denied. You can only modify homework you assigned',
+      );
+    }
+
+    return homework;
+  }
 
   /**
    * Teacher assigns homework
@@ -156,7 +239,11 @@ export class HomeworkService {
       },
     });
 
-    return homework;
+    return {
+      ...homework,
+      attachments: [],
+      attachmentUrl: null,
+    };
   }
 
   /**
@@ -263,8 +350,10 @@ export class HomeworkService {
       this.prisma.homework.count({ where }),
     ]);
 
+    const enrichedData = await this.attachHomeworkFiles(data);
+
     return {
-      data,
+      data: enrichedData,
       meta: {
         page,
         limit,
@@ -369,12 +458,14 @@ export class HomeworkService {
       this.prisma.homework.count({ where }),
     ]);
 
+    const enrichedHomeworks = await this.attachHomeworkFiles(homeworks);
+
     return {
       class: {
         id: classId,
       },
-      homeworks,
-      data: homeworks,
+      homeworks: enrichedHomeworks,
+      data: enrichedHomeworks,
       total,
       meta: {
         page,
@@ -464,13 +555,21 @@ export class HomeworkService {
           'Access denied. You can only view homework for your class',
         );
       }
+    } else if (
+      currentUser.role === Role.SCHOOL_ADMIN ||
+      currentUser.role === Role.SUPER_ADMIN
+    ) {
+      if (currentUser.schoolId && homework.class.schoolId !== currentUser.schoolId) {
+        throw new ForbiddenException(
+          'Access denied. You can only view homework for your school',
+        );
+      }
     } else {
-      throw new ForbiddenException(
-        'Only TEACHER and STUDENT can view homework',
-      );
+      throw new ForbiddenException('Access denied to view homework');
     }
 
-    return homework;
+    const [enriched] = await this.attachHomeworkFiles([homework]);
+    return enriched;
   }
 
   /**
@@ -579,7 +678,277 @@ export class HomeworkService {
       },
     });
 
-    return updatedHomework;
+    const [enriched] = await this.attachHomeworkFiles([updatedHomework]);
+    return enriched;
+  }
+
+  /**
+   * Upload homework photos or PDF worksheets (Cloudflare R2 when configured, local uploads/ fallback)
+   */
+  async uploadAttachments(
+    homeworkId: string,
+    files: any[],
+    currentUser: { userId: string; role: Role; schoolId?: string },
+  ) {
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new BadRequestException('Please select at least one photo or PDF file');
+    }
+
+    const homework = await this.verifyManageableHomework(homeworkId, currentUser);
+    const rawMap = await loadRawHomeworkAttachmentsMap(this.prisma, [homeworkId]);
+    const existing = rawMap.get(homeworkId)?.attachments || [];
+
+    if (existing.length + files.length > 5) {
+      throw new BadRequestException(
+        `Maximum 5 attachments allowed per homework (currently ${existing.length})`,
+      );
+    }
+
+    const schoolId = homework.class.schoolId || currentUser.schoolId!;
+    const schoolSeg = sanitizeSegment(schoolId);
+    const hwSeg = sanitizeSegment(homeworkId);
+    const newlyAdded: HomeworkAttachmentRecord[] = [];
+
+    for (const file of files) {
+      const { normalizedMimeType } = await validateUploadedFile(file);
+      const originalName = file.originalname || 'homework-file';
+      const sanitizedOriginal = originalName.replace(/[^a-zA-Z0-9.-]/g, '_');
+      const uniqueBase = `${Date.now()}_${randomBytes(4).toString('hex')}_${sanitizedOriginal}`;
+      const attachmentId = `att-${randomBytes(6).toString('hex')}`;
+      const isImg = isImageFile(originalName, normalizedMimeType);
+
+      if (isImg) {
+        const processed = await processImageToWebP(file.buffer, uniqueBase, {
+          maxWidth: 1600,
+          maxHeight: 1600,
+          quality: 82,
+          thumbWidth: 240,
+          thumbHeight: 240,
+        });
+
+        if (this.r2Storage?.isEnabled()) {
+          const objectKey = `schools/${schoolSeg}/homework/${hwSeg}/${processed.webpFileName}`;
+          const thumbKey = `schools/${schoolSeg}/thumbnails/hw_${hwSeg}_${processed.thumbnailFileName}`;
+
+          await Promise.all([
+            this.r2Storage.uploadBuffer(objectKey, processed.webpBuffer, 'image/webp', {
+              cacheControl: 'public, max-age=31536000',
+            }),
+            this.r2Storage.uploadBuffer(
+              thumbKey,
+              processed.thumbnailBuffer,
+              'image/webp',
+              { cacheControl: 'public, max-age=31536000' },
+            ),
+          ]);
+
+          newlyAdded.push({
+            id: attachmentId,
+            fileName: processed.webpFileName,
+            originalName,
+            mimeType: 'image/webp',
+            size: processed.size,
+            kind: 'image',
+            key: objectKey,
+            thumbnailKey: thumbKey,
+            uploadedByUserId: currentUser.userId,
+            uploadedAt: new Date().toISOString(),
+          });
+        } else {
+          const hwDir = path.join(getUploadsRoot(), 'homework', schoolSeg, hwSeg);
+          if (!fs.existsSync(hwDir)) {
+            fs.mkdirSync(hwDir, { recursive: true });
+          }
+          fs.writeFileSync(path.join(hwDir, processed.webpFileName), processed.webpBuffer);
+          fs.writeFileSync(path.join(hwDir, processed.thumbnailFileName), processed.thumbnailBuffer);
+
+          newlyAdded.push({
+            id: attachmentId,
+            fileName: processed.webpFileName,
+            originalName,
+            mimeType: 'image/webp',
+            size: processed.size,
+            kind: 'image',
+            key: `uploads/homework/${schoolSeg}/${hwSeg}/${processed.webpFileName}`,
+            thumbnailKey: `uploads/homework/${schoolSeg}/${hwSeg}/${processed.thumbnailFileName}`,
+            uploadedByUserId: currentUser.userId,
+            uploadedAt: new Date().toISOString(),
+          });
+        }
+      } else {
+        const safePdfName = uniqueBase.toLowerCase().endsWith('.pdf')
+          ? uniqueBase
+          : `${uniqueBase.replace(/\.[^/.]+$/, '')}.pdf`;
+
+        if (this.r2Storage?.isEnabled()) {
+          const objectKey = `schools/${schoolSeg}/homework/${hwSeg}/${safePdfName}`;
+          await this.r2Storage.uploadBuffer(objectKey, file.buffer, 'application/pdf', {
+            cacheControl: 'public, max-age=31536000',
+          });
+
+          newlyAdded.push({
+            id: attachmentId,
+            fileName: safePdfName,
+            originalName,
+            mimeType: 'application/pdf',
+            size: file.size || file.buffer.length,
+            kind: 'pdf',
+            key: objectKey,
+            thumbnailKey: null,
+            uploadedByUserId: currentUser.userId,
+            uploadedAt: new Date().toISOString(),
+          });
+        } else {
+          const hwDir = path.join(getUploadsRoot(), 'homework', schoolSeg, hwSeg);
+          if (!fs.existsSync(hwDir)) {
+            fs.mkdirSync(hwDir, { recursive: true });
+          }
+          fs.writeFileSync(path.join(hwDir, safePdfName), file.buffer);
+
+          newlyAdded.push({
+            id: attachmentId,
+            fileName: safePdfName,
+            originalName,
+            mimeType: 'application/pdf',
+            size: file.size || file.buffer.length,
+            kind: 'pdf',
+            key: `uploads/homework/${schoolSeg}/${hwSeg}/${safePdfName}`,
+            thumbnailKey: null,
+            uploadedByUserId: currentUser.userId,
+            uploadedAt: new Date().toISOString(),
+          });
+        }
+      }
+    }
+
+    const mergedRaw = [...existing, ...newlyAdded];
+    await saveHomeworkAttachmentsRecord(this.prisma, schoolId, homeworkId, mergedRaw);
+    const resolved = await Promise.all(
+      mergedRaw.map((att) => resolveHomeworkAttachmentView(att, this.r2Storage)),
+    );
+
+    return {
+      homeworkId,
+      attachments: resolved,
+      attachmentUrl: resolved[0]?.url || null,
+    };
+  }
+
+  /**
+   * Delete a single attachment from a homework assignment
+   */
+  async removeAttachment(
+    homeworkId: string,
+    attachmentId: string,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+  ) {
+    const homework = await this.verifyManageableHomework(homeworkId, currentUser);
+    const rawMap = await loadRawHomeworkAttachmentsMap(this.prisma, [homeworkId]);
+    const existing = rawMap.get(homeworkId)?.attachments || [];
+    const target = existing.find((a) => a.id === attachmentId);
+    if (!target) {
+      throw new NotFoundException('Homework attachment not found');
+    }
+
+    await deleteHomeworkAttachmentStorage(target, this.r2Storage);
+    const remainingRaw = existing.filter((a) => a.id !== attachmentId);
+    await saveHomeworkAttachmentsRecord(
+      this.prisma,
+      homework.class.schoolId,
+      homeworkId,
+      remainingRaw,
+    );
+    const resolved = await Promise.all(
+      remainingRaw.map((att) => resolveHomeworkAttachmentView(att, this.r2Storage)),
+    );
+
+    return {
+      homeworkId,
+      attachments: resolved,
+      attachmentUrl: resolved[0]?.url || null,
+    };
+  }
+
+  /**
+   * Stream/download a homework attachment securely (handles both R2 and local fallback)
+   */
+  async downloadAttachment(
+    homeworkId: string,
+    attachmentId: string,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+  ): Promise<{ buffer: Buffer; fileName: string; mimeType: string }> {
+    const homework = await this.prisma.homework.findUnique({
+      where: { id: homeworkId },
+      include: { class: { select: { id: true, schoolId: true } } },
+    });
+
+    if (!homework) {
+      throw new NotFoundException(`Homework with ID ${homeworkId} not found`);
+    }
+
+    if (currentUser.role === Role.STUDENT) {
+      const student = await this.prisma.student.findFirst({
+        where: { userId: currentUser.userId },
+        select: { classId: true },
+      });
+      if (!student || student.classId !== homework.classId) {
+        throw new ForbiddenException('Access denied');
+      }
+    } else if (currentUser.role === Role.PARENT) {
+      const parent = await this.prisma.parent.findFirst({
+        where: { userId: currentUser.userId },
+        select: { students: { select: { classId: true } } },
+      });
+      const classIds = (parent?.students || []).map((s) => s.classId);
+      if (!classIds.includes(homework.classId)) {
+        throw new ForbiddenException('Access denied');
+      }
+    } else if (
+      currentUser.role === Role.TEACHER ||
+      currentUser.role === Role.SCHOOL_ADMIN ||
+      currentUser.role === Role.SUPER_ADMIN
+    ) {
+      if (currentUser.schoolId && homework.class.schoolId !== currentUser.schoolId) {
+        throw new ForbiddenException('Access denied');
+      }
+    } else {
+      throw new ForbiddenException('Access denied');
+    }
+
+    const rawMap = await loadRawHomeworkAttachmentsMap(this.prisma, [homeworkId]);
+    const att = (rawMap.get(homeworkId)?.attachments || []).find(
+      (a) => a.id === attachmentId,
+    );
+    if (!att) {
+      throw new NotFoundException('Homework attachment not found');
+    }
+
+    if (
+      this.r2Storage?.isEnabled() &&
+      att.key &&
+      this.r2Storage.isStructuredObjectKey(att.key)
+    ) {
+      const buffer = await this.r2Storage.getObjectBuffer(att.key);
+      if (!buffer) {
+        throw new NotFoundException('Attachment file not found in object storage');
+      }
+      return {
+        buffer,
+        fileName: att.originalName || att.fileName,
+        mimeType: att.mimeType || 'application/octet-stream',
+      };
+    }
+
+    const filePath = resolveLocalUploadAbsolutePath(att.key);
+    if (!filePath || !fs.existsSync(filePath)) {
+      throw new NotFoundException('Attachment file not found on server');
+    }
+
+    return {
+      buffer: fs.readFileSync(filePath),
+      fileName: att.originalName || att.fileName,
+      mimeType: att.mimeType || 'application/octet-stream',
+    };
   }
 
   /**
@@ -590,47 +959,19 @@ export class HomeworkService {
     id: string,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ) {
-    const isTeacher = currentUser.role === Role.TEACHER;
-    const isAdmin =
-      currentUser.role === Role.SCHOOL_ADMIN ||
-      currentUser.role === Role.SUPER_ADMIN;
+    const homework = await this.verifyManageableHomework(id, currentUser);
 
-    if (!isTeacher && !isAdmin) {
-      throw new ForbiddenException('Only TEACHER or ADMIN can delete homework');
+    const rawMap = await loadRawHomeworkAttachmentsMap(this.prisma, [id]);
+    const existingAttachments = rawMap.get(id)?.attachments || [];
+    for (const att of existingAttachments) {
+      await deleteHomeworkAttachmentStorage(att, this.r2Storage);
     }
-
-    if (!currentUser.schoolId) {
-      throw new ForbiddenException('User must be associated with a school');
-    }
-
-    let teacherId: string | null = null;
-    if (isTeacher) {
-      const teacher = await this.prisma.teacher.findFirst({
-        where: {
-          userId: currentUser.userId,
-        },
-      });
-
-      if (!teacher) {
-        throw new NotFoundException('Teacher profile not found');
-      }
-      teacherId = teacher.id;
-    }
-
-    const homework = await this.prisma.homework.findUnique({
-      where: { id },
-    });
-
-    if (!homework) {
-      throw new NotFoundException(`Homework with ID ${id} not found`);
-    }
-
-    // Verify teacher owns this homework (if teacher)
-    if (isTeacher && homework.teacherId !== teacherId) {
-      throw new ForbiddenException(
-        'Access denied. You can only delete homework you assigned',
-      );
-    }
+    await saveHomeworkAttachmentsRecord(
+      this.prisma,
+      homework.class.schoolId,
+      id,
+      [],
+    );
 
     await this.prisma.homework.delete({
       where: { id },

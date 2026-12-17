@@ -32,14 +32,36 @@ SLOW_QUERY_THRESHOLD_MS=1000
 SENTRY_DSN=
 DATABASE_READ_URL=
 
-# Redis Configuration (Optional - recommended in production for cache & rate limiting)
+# Redis Configuration (Optional - recommended in production for cache, rate limiting & Bull queues)
+REDIS_URL=
 REDIS_HOST=localhost
 REDIS_PORT=6379
 REDIS_PASSWORD=
 REDIS_DB=0
 REDIS_TTL=600
+DISABLE_REDIS=false
 
-# AWS Configuration (Optional)
+# Email Dispatch & Cron Configuration (Optional)
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_USER=
+SMTP_PASS=
+EMAIL_FROM=noreply@school-erp.local
+RESEND_API_KEY=
+CRON_TIMEZONE=Asia/Kolkata
+DEFAULT_MONTHLY_FEE_AMOUNT=2500
+
+# Cloudflare R2 Storage Configuration (PDFs, Images, Admit Cards & ID Cards)
+R2_ACCOUNT_ID=
+R2_ENDPOINT=
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=
+R2_BUCKET=
+R2_REGION=auto
+R2_PUBLIC_URL=
+R2_SIGNED_URL_EXPIRES_SECONDS=3600
+
+# AWS S3 Configuration (Optional fallback if not using R2_* keys)
 AWS_ACCESS_KEY_ID=
 AWS_SECRET_ACCESS_KEY=
 AWS_REGION=us-east-1

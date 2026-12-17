@@ -11,7 +11,11 @@ import {
 } from '@nestjs/common';
 import { AttendanceService } from './attendance.service';
 import { ReportsService } from '../reports/reports.service';
-import { MarkAttendanceDto } from './dto/mark-attendance.dto';
+import {
+  MarkAttendanceDto,
+  MarkTeacherAttendanceDto,
+  TeacherAttendanceQueryDto,
+} from './dto/mark-attendance.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
 import { ViewAttendanceDto, AttendanceReportsQueryDto } from './dto/view-attendance.dto';
 import { MonthlyReportDto } from './dto/monthly-report.dto';
@@ -102,6 +106,32 @@ export class AttendanceController {
     @CurrentUser() user: any,
   ) {
     return this.attendanceService.getMonthlyReport(monthlyReportDto, {
+      userId: user.userId,
+      role: user.role,
+      schoolId: user.schoolId,
+    });
+  }
+
+  @Post('teachers')
+  @Roles(Role.SCHOOL_ADMIN, Role.SUPER_ADMIN)
+  markTeacherAttendance(
+    @Body() dto: MarkTeacherAttendanceDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.attendanceService.markTeacherAttendance(dto, {
+      userId: user.userId,
+      role: user.role,
+      schoolId: user.schoolId,
+    });
+  }
+
+  @Get('teachers')
+  @Roles(Role.SCHOOL_ADMIN, Role.SUPER_ADMIN, Role.TEACHER)
+  getTeacherAttendance(
+    @Query() query: TeacherAttendanceQueryDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.attendanceService.getTeacherAttendance(query, {
       userId: user.userId,
       role: user.role,
       schoolId: user.schoolId,

@@ -7,12 +7,14 @@ import {
   Param,
   Delete,
   Query,
+  Res,
+  HttpStatus,
   UseGuards,
   UseInterceptors,
   UploadedFile,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { BadRequestException } from '@nestjs/common';
+import { Response } from 'express';
 import { DocumentsService } from './documents.service';
 import { UploadDocumentDto } from './dto/upload-document.dto';
 import {
@@ -85,6 +87,27 @@ export class DocumentsController {
       role: user.role,
       schoolId: user.schoolId,
     });
+  }
+
+  @Get(':id/download')
+  async downloadDocument(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+    @Res() res: Response,
+  ) {
+    const { buffer, fileName, fileType } =
+      await this.documentsService.getDocumentFile(id, {
+        userId: user.userId,
+        role: user.role,
+        schoolId: user.schoolId,
+      });
+    res.setHeader('Content-Type', fileType);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${fileName.replace(/["\r\n]/g, '_')}"`,
+    );
+    res.setHeader('Content-Length', buffer.length);
+    return res.status(HttpStatus.OK).send(buffer);
   }
 
   @Patch(':id')

@@ -61,6 +61,19 @@ export class ParentsController {
     );
   }
 
+  @Get('my-students/:studentId/profile')
+  @Roles(Role.PARENT, Role.SCHOOL_ADMIN, Role.SUPER_ADMIN)
+  getLinkedStudentFullProfile(
+    @Param('studentId') studentId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.parentsService.getLinkedStudentFullProfile(studentId, {
+      userId: user.userId,
+      role: user.role,
+      schoolId: user.schoolId,
+    });
+  }
+
   @Get(':id')
   @Roles(Role.SCHOOL_ADMIN, Role.PARENT)
   findOne(@Param('id') id: string, @CurrentUser() user: any) {

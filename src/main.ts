@@ -4,7 +4,11 @@ import { ValidationPipe, INestApplication } from '@nestjs/common';
 import { AppModule } from './app.module';
 import { join } from 'path';
 import * as express from 'express';
-import { getOrCreateUploadThumbnail } from './common/utils/image-processor';
+import {
+  generateThumbnailBufferFromBuffer,
+  getOrCreateUploadThumbnail,
+} from './common/utils/image-processor';
+import { R2StorageService } from './common/storage/r2-storage.service';
 import { createCompressionMiddleware } from './common/middleware/compression.middleware';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { AppLogger } from './common/logger';
@@ -86,7 +90,7 @@ async function bootstrap(): Promise<INestApplication> {
       credentials: true, // Required for cross-domain cookie transmission
     });
 
-    // On-demand cached WebP thumbnail endpoint for local uploaded images
+    // On-demand cached WebP thumbnail endpoint for local or R2-backed uploaded images
     app.use('/uploads/thumbnail', async (req: express.Request, res: express.Response) => {
       const src = typeof req.query.src === 'string' ? req.query.src : '';
       const width = Number(req.query.w) || 120;
@@ -98,12 +102,49 @@ async function bootstrap(): Promise<INestApplication> {
 
       try {
         const thumbPath = await getOrCreateUploadThumbnail(src, width, height);
-        if (!thumbPath) {
-          return res.status(404).json({ message: 'Thumbnail source not found' });
+        if (thumbPath) {
+          res.setHeader('Content-Type', 'image/webp');
+          res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+          return res.sendFile(thumbPath);
         }
-        res.setHeader('Content-Type', 'image/webp');
-        res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
-        return res.sendFile(thumbPath);
+
+        const r2Storage = app.get(R2StorageService, { strict: false });
+        if (r2Storage?.isEnabled()) {
+          let r2Key: string | null = null;
+          const cleanSrc = src.split('?')[0];
+          const photoMatch = cleanSrc.match(/^\/?uploads\/photos\/([^/]+)\/([^/]+)$/);
+          if (photoMatch) {
+            r2Key = `schools/${photoMatch[1]}/photos/${photoMatch[2]}`;
+          } else if (cleanSrc.startsWith('schools/')) {
+            r2Key = cleanSrc;
+          } else if (cleanSrc.startsWith('http')) {
+            try {
+              const parsed = new URL(cleanSrc);
+              const idx = parsed.pathname.indexOf('/schools/');
+              if (idx >= 0) {
+                r2Key = parsed.pathname.slice(idx + 1);
+              }
+            } catch {
+              r2Key = null;
+            }
+          }
+
+          if (r2Key) {
+            const imgBuf = await r2Storage.getObjectBuffer(r2Key);
+            if (imgBuf) {
+              const thumbBuf = await generateThumbnailBufferFromBuffer(
+                imgBuf,
+                width,
+                height,
+              );
+              res.setHeader('Content-Type', 'image/webp');
+              res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+              return res.send(thumbBuf);
+            }
+          }
+        }
+
+        return res.status(404).json({ message: 'Thumbnail source not found' });
       } catch {
         return res.status(500).json({ message: 'Failed to generate thumbnail' });
       }
@@ -116,6 +157,28 @@ async function bootstrap(): Promise<INestApplication> {
         maxAge: '7d',
       }),
     );
+
+    // R2 fallback for legacy /uploads/photos/<schoolId>/<file> paths when disk is stateless
+    app.use('/uploads/photos', async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      const r2Storage = app.get(R2StorageService, { strict: false });
+      if (!r2Storage?.isEnabled()) return next();
+      const rel = req.path.replace(/^\/+/, '');
+      const parts = rel.split('/').filter(Boolean);
+      if (parts.length !== 2) return next();
+      const [schoolSeg, fileSeg] = parts;
+      try {
+        const buf = await r2Storage.getObjectBuffer(`schools/${schoolSeg}/photos/${fileSeg}`);
+        if (!buf) return next();
+        res.setHeader(
+          'Content-Type',
+          fileSeg.endsWith('.webp') ? 'image/webp' : 'image/png',
+        );
+        res.setHeader('Cache-Control', 'public, max-age=604800');
+        return res.send(buf);
+      } catch {
+        return next();
+      }
+    });
 
     await app.init();
     cachedApp = app;

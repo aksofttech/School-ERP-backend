@@ -1,5 +1,5 @@
-import { IsOptional, IsEnum, IsUUID, IsString } from 'class-validator';
-import { Type } from 'class-transformer';
+import { IsBoolean, IsEnum, IsOptional, IsString, IsUUID } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 import { Role } from '../../common/enums';
 import { PaginationDto } from '../../common/utils/pagination.dto';
 
@@ -8,6 +8,11 @@ export class ListUsersDto extends PaginationDto {
   @IsEnum(Role)
   @Type(() => String)
   role?: Role;
+
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true')
+  @IsBoolean()
+  staffOnly?: boolean;
 
   @IsOptional()
   @IsUUID()

@@ -1,8 +1,10 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
+import { StorageModule } from './common/storage/storage.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { CacheModule } from './common/cache/cache.module';
+import { QueueModule } from './queue/queue.module';
 import { AuthModule } from './auth/auth.module';
 import { UsersModule } from './users/users.module';
 import { StudentsModule } from './students/students.module';
@@ -28,19 +30,27 @@ import { DashboardModule } from './dashboard/dashboard.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { PayrollModule } from './payroll/payroll.module';
 import { BulkImportModule } from './bulk-import/bulk-import.module';
+import { PdfModule } from './pdf/pdf.module';
+import { EmailDispatchModule } from './email-dispatch/email-dispatch.module';
+import { ScheduledTasksModule } from './scheduled-tasks/scheduled-tasks.module';
+import { ExportModule } from './export/export.module';
+import { ExamFormsModule } from './exam-forms/exam-forms.module';
 import { AppController } from './app.controller';
 import authConfig from './config/auth.config';
+import awsConfig from './config/aws.config';
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      load: [authConfig],
+      load: [authConfig, awsConfig],
       envFilePath: '.env',
     }),
     ScheduleModule.forRoot(),
     PrismaModule,
     CacheModule,
+    StorageModule,
+    QueueModule,
     AuthModule,
     UsersModule,
     StudentsModule,
@@ -66,6 +76,11 @@ import authConfig from './config/auth.config';
     NotificationsModule,
     PayrollModule,
     BulkImportModule,
+    PdfModule,
+    EmailDispatchModule,
+    ScheduledTasksModule,
+    ExportModule,
+    ExamFormsModule,
   ],
   controllers: [AppController],
 })

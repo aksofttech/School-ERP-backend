@@ -129,3 +129,122 @@ export async function getOrCreateUploadThumbnail(
 
   return thumbPath;
 }
+
+export interface ProcessedIdCardPortrait {
+  pngBuffer: Buffer;
+  thumbWebpBuffer: Buffer;
+  pngPath: string;
+  pngFile: string;
+  thumbFile: string;
+  photoKey: string;
+  thumbKey: string;
+  photoUrl: string;
+  thumbnailUrl: string;
+  width: number;
+  height: number;
+}
+
+function sanitizeSegmentForPath(val: string): string {
+  return String(val || 'default').replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+export async function generateThumbnailBufferFromBuffer(
+  buffer: Buffer,
+  width = 120,
+  height = 120,
+): Promise<Buffer> {
+  const safeW = Math.min(Math.max(Number(width) || 120, 32), 600);
+  const safeH = Math.min(Math.max(Number(height) || 120, 32), 600);
+  return sharp(buffer)
+    .rotate()
+    .resize(safeW, safeH, { fit: 'cover', position: 'centre' })
+    .webp({ quality: 75 })
+    .toBuffer();
+}
+
+export function buildStudentPhotoR2Keys(
+  schoolId: string,
+  studentId: string,
+): { photoKey: string; thumbKey: string; pngFile: string; thumbFile: string } {
+  const safeSchool = sanitizeSegmentForPath(schoolId);
+  const safeStudent = sanitizeSegmentForPath(studentId);
+  const pngFile = `${safeStudent}.png`;
+  const thumbFile = `${safeStudent}_thumb.webp`;
+  return {
+    pngFile,
+    thumbFile,
+    photoKey: `schools/${safeSchool}/photos/${pngFile}`,
+    thumbKey: `schools/${safeSchool}/photos/${thumbFile}`,
+  };
+}
+
+/**
+ * Crops and compresses student photo to exact 1:1.2 portrait ratio (300x360 px @ 300 DPI)
+ * using sharp attention-cropping so selfies/landscape uploads never stretch or clip heads.
+ */
+export async function processIdCardPortraitPhoto(
+  buffer: Buffer,
+  schoolId: string,
+  studentId: string,
+  options: { writeToDisk?: boolean } = {},
+): Promise<ProcessedIdCardPortrait> {
+  const safeSchool = sanitizeSegmentForPath(schoolId);
+  const { pngFile, thumbFile, photoKey, thumbKey } = buildStudentPhotoR2Keys(
+    schoolId,
+    studentId,
+  );
+  const dir = path.join(getUploadsRoot(), 'photos', safeSchool);
+  const pngPath = path.join(dir, pngFile);
+  const thumbPath = path.join(dir, thumbFile);
+
+  const width = 300;
+  const height = 360;
+
+  const pngBuffer = await sharp(buffer)
+    .rotate()
+    .resize(width, height, { fit: 'cover', position: 'attention' })
+    .png({ quality: 90, compressionLevel: 8 })
+    .toBuffer();
+
+  const thumbWebpBuffer = await sharp(pngBuffer)
+    .resize(150, 180, { fit: 'cover' })
+    .webp({ quality: 80 })
+    .toBuffer();
+
+  if (options.writeToDisk !== false) {
+    await fs.promises.mkdir(dir, { recursive: true });
+    await Promise.all([
+      fs.promises.writeFile(pngPath, pngBuffer),
+      fs.promises.writeFile(thumbPath, thumbWebpBuffer),
+    ]);
+  }
+
+  return {
+    pngBuffer,
+    thumbWebpBuffer,
+    pngPath,
+    pngFile,
+    thumbFile,
+    photoKey,
+    thumbKey,
+    photoUrl: `/uploads/photos/${safeSchool}/${pngFile}`,
+    thumbnailUrl: `/uploads/photos/${safeSchool}/${thumbFile}`,
+    width,
+    height,
+  };
+}
+
+export function resolveStudentPhotoPath(
+  schoolId: string,
+  studentId: string,
+): string | null {
+  const safeSchool = sanitizeSegmentForPath(schoolId);
+  const safeStudent = sanitizeSegmentForPath(studentId);
+  const candidate = path.join(
+    getUploadsRoot(),
+    'photos',
+    safeSchool,
+    `${safeStudent}.png`,
+  );
+  return fs.existsSync(candidate) ? candidate : null;
+}

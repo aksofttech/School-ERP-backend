@@ -46,7 +46,7 @@ export class ReportsService {
     attendanceReportDto: AttendanceReportDto,
     currentUser: { userId: string; role: Role; schoolId?: string },
   ) {
-    const { studentId, classId, startDate, endDate } = attendanceReportDto;
+    const { studentId, classId, sectionId, startDate, endDate } = attendanceReportDto;
     const { page, limit, skip } = normalizePagination(attendanceReportDto, 50);
 
     // Build where clause based on role
@@ -109,19 +109,27 @@ export class ReportsService {
       }
     } else if (
       currentUser.role === Role.SCHOOL_ADMIN ||
-      currentUser.role === Role.TEACHER
+      currentUser.role === Role.TEACHER ||
+      currentUser.role === Role.SUPER_ADMIN
     ) {
-      // SCHOOL_ADMIN/TEACHER can view attendance in their school
-      if (!currentUser.schoolId) {
+      if (currentUser.role !== Role.SUPER_ADMIN && !currentUser.schoolId) {
         throw new ForbiddenException('User must be associated with a school');
       }
 
-      where.student = {
-        schoolId: currentUser.schoolId,
-      };
+      if (currentUser.schoolId) {
+        where.student = {
+          schoolId: currentUser.schoolId,
+        };
+      } else {
+        where.student = {};
+      }
 
       if (classId) {
         where.student.classId = classId;
+      }
+
+      if (sectionId) {
+        where.student.sectionId = sectionId;
       }
 
       if (studentId) {
@@ -144,12 +152,12 @@ export class ReportsService {
       }
     }
 
-    const cacheKey = `reports:attendance:${currentUser.userId}:${currentUser.schoolId || 'global'}:${JSON.stringify({ studentId, classId, startDate, endDate, page, limit })}`;
+    const cacheKey = `reports:attendance:${currentUser.userId}:${currentUser.schoolId || 'global'}:${JSON.stringify({ studentId, classId, sectionId, startDate, endDate, page, limit })}`;
 
     return this.cache.getOrSet(
       cacheKey,
       async () => {
-        const [attendanceRecords, statusGroups] = await Promise.all([
+        const [attendanceRecords, statusGroups, fullPeriodRows] = await Promise.all([
           this.prisma.attendance.findMany({
             where,
             skip,
@@ -195,6 +203,31 @@ export class ReportsService {
             where,
             _count: { _all: true },
           }),
+          this.prisma.attendance.findMany({
+            where,
+            take: 2500,
+            select: {
+              status: true,
+              studentId: true,
+              student: {
+                select: {
+                  id: true,
+                  rollNumber: true,
+                  classId: true,
+                  sectionId: true,
+                  user: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                    },
+                  },
+                  class: { select: { id: true, name: true } },
+                  section: { select: { id: true, name: true } },
+                },
+              },
+            },
+          }),
         ]);
 
         let present = 0;
@@ -211,8 +244,47 @@ export class ReportsService {
         const attendancePercentage =
           totalRecords > 0 ? ((present / totalRecords) * 100).toFixed(2) : '0.00';
 
-        // Group paginated slice by student for breakdown
-        const studentStats = attendanceRecords.reduce(
+        // Group full period rows by class for charts
+        const classStatMap = new Map<
+          string,
+          {
+            classId: string;
+            className: string;
+            total: number;
+            present: number;
+            absent: number;
+            late: number;
+          }
+        >();
+        for (const row of fullPeriodRows) {
+          const clsId = row.student?.class?.id || row.student?.classId || 'unassigned';
+          const clsName = row.student?.class?.name || 'Unassigned';
+          if (!classStatMap.has(clsId)) {
+            classStatMap.set(clsId, {
+              classId: clsId,
+              className: clsName,
+              total: 0,
+              present: 0,
+              absent: 0,
+              late: 0,
+            });
+          }
+          const stat = classStatMap.get(clsId)!;
+          stat.total += 1;
+          if (row.status === AttendanceStatus.PRESENT) stat.present += 1;
+          else if (row.status === AttendanceStatus.ABSENT) stat.absent += 1;
+          else if (row.status === AttendanceStatus.LATE) stat.late += 1;
+        }
+
+        const byClass = Array.from(classStatMap.values())
+          .map((c) => ({
+            ...c,
+            percentage: c.total > 0 ? Math.round((c.present / c.total) * 100) : 0,
+          }))
+          .sort((a, b) => a.className.localeCompare(b.className));
+
+        // Group full period rows by student for complete breakdown
+        const studentStats = fullPeriodRows.reduce(
           (acc, record) => {
             const stId = record.studentId;
             if (!acc[stId]) {
@@ -248,8 +320,10 @@ export class ReportsService {
             present,
             absent,
             late,
+            excused: 0,
             attendancePercentage: `${attendancePercentage}%`,
           },
+          byClass,
           byStudent: studentDetails,
           details: attendanceRecords,
           data: attendanceRecords,

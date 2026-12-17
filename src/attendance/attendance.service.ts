@@ -6,7 +6,12 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { MarkAttendanceDto } from './dto/mark-attendance.dto';
+import {
+  MarkAttendanceDto,
+  MarkTeacherAttendanceDto,
+  TeacherAttendanceQueryDto,
+  TeacherAttendanceStatus,
+} from './dto/mark-attendance.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
 import { ViewAttendanceDto } from './dto/view-attendance.dto';
 import { MonthlyReportDto } from './dto/monthly-report.dto';
@@ -757,11 +762,27 @@ export class AttendanceService {
         const studentPresence =
           totalTodayRecords > 0
             ? Math.round((todayPresent / totalTodayRecords) * 100)
-            : totalStudents > 0
-            ? 100
             : 0;
 
-        const staffPresence = totalTeachers > 0 ? 100 : 0;
+        const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+        const todayStaffLog = await this.prisma.systemLog.findFirst({
+          where: {
+            level: 'TEACHER_ATTENDANCE',
+            message: { startsWith: `[TEACHER_ATTENDANCE|${schoolId}|${todayKey}]|` },
+          },
+          orderBy: { createdAt: 'desc' },
+        });
+        const parsedStaffSnapshot = todayStaffLog
+          ? this.parseTeacherSnapshotLog(todayStaffLog.message, schoolId)
+          : null;
+        const todayStaffRecords = parsedStaffSnapshot?.records || [];
+        const todayStaffPresent = todayStaffRecords.filter(
+          (r) => r.status === TeacherAttendanceStatus.PRESENT,
+        ).length;
+        const staffMarkedToday = todayStaffRecords.length > 0;
+        const staffPresence = staffMarkedToday
+          ? Math.round((todayStaffPresent / todayStaffRecords.length) * 100)
+          : 0;
         const absences = todayAbsent;
 
         const weeklyTrend = [];
@@ -827,6 +848,8 @@ export class AttendanceService {
             totalClasses,
             todayPresent,
             todayAbsent,
+            todayStaffPresent,
+            staffMarkedToday,
           },
           weeklyTrend,
           classBreakdown,
@@ -842,5 +865,355 @@ export class AttendanceService {
       },
       CACHE_TTL.DASHBOARD_SECONDS,
     );
+  }
+
+  private resolveTeacherDateKey(rawDate?: string): string {
+    if (!rawDate) {
+      return new Date().toISOString().slice(0, 10);
+    }
+    const isoPrefixMatch = String(rawDate).trim().match(/^(\d{4}-\d{2}-\d{2})/);
+    if (isoPrefixMatch) {
+      return isoPrefixMatch[1];
+    }
+    const parsed = new Date(rawDate);
+    if (Number.isNaN(parsed.getTime())) {
+      throw new BadRequestException('Invalid attendance date');
+    }
+    return parsed.toISOString().slice(0, 10);
+  }
+
+  private async resolveSchoolIdForTeachers(currentUser: {
+    schoolId?: string;
+  }): Promise<string> {
+    if (currentUser.schoolId) {
+      return currentUser.schoolId;
+    }
+    const firstSchool = await this.prisma.school.findFirst({
+      select: { id: true },
+    });
+    if (!firstSchool) {
+      throw new ForbiddenException('User must be associated with a school');
+    }
+    return firstSchool.id;
+  }
+
+  private parseTeacherSnapshotLog(
+    message: string,
+    expectedSchoolId: string,
+  ): {
+    date: string;
+    recordedAt: string;
+    recordedBy?: string;
+    records: Array<{ teacherId: string; status: TeacherAttendanceStatus }>;
+  } | null {
+    const match = message.match(
+      /^\[TEACHER_ATTENDANCE\|([^|]+)\|(\d{4}-\d{2}-\d{2})\]\|([\s\S]+)$/,
+    );
+    if (!match || match[1] !== expectedSchoolId) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(match[3]);
+      if (!parsed || !Array.isArray(parsed.records)) {
+        return null;
+      }
+      return {
+        date: parsed.date || match[2],
+        recordedAt: parsed.recordedAt || '',
+        recordedBy: parsed.recordedBy,
+        records: parsed.records,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Mark daily attendance for teachers/staff.
+   */
+  async markTeacherAttendance(
+    dto: MarkTeacherAttendanceDto,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+  ) {
+    if (!dto.records || dto.records.length === 0) {
+      throw new BadRequestException('At least one teacher attendance record is required');
+    }
+
+    const schoolId = await this.resolveSchoolIdForTeachers(currentUser);
+    const dateKey = this.resolveTeacherDateKey(dto.date);
+
+    const dedupMap = new Map<string, TeacherAttendanceStatus>();
+    for (const item of dto.records) {
+      dedupMap.set(item.teacherId, item.status);
+    }
+    const teacherIds = Array.from(dedupMap.keys());
+
+    const teachers = await this.prisma.teacher.findMany({
+      where: {
+        id: { in: teacherIds },
+        schoolId,
+      },
+      select: {
+        id: true,
+        qualification: true,
+        experience: true,
+        user: { select: { firstName: true, lastName: true, email: true } },
+      },
+    });
+
+    if (teachers.length !== teacherIds.length) {
+      throw new NotFoundException(
+        'One or more teachers were not found in your school',
+      );
+    }
+
+    const normalizedRecords = teacherIds.map((teacherId) => ({
+      teacherId,
+      status: dedupMap.get(teacherId)!,
+    }));
+
+    const prefix = `[TEACHER_ATTENDANCE|${schoolId}|${dateKey}]|`;
+    const snapshot = {
+      schoolId,
+      date: dateKey,
+      recordedBy: currentUser.userId,
+      recordedAt: new Date().toISOString(),
+      records: normalizedRecords,
+    };
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.systemLog.deleteMany({
+        where: {
+          level: 'TEACHER_ATTENDANCE',
+          message: { startsWith: prefix },
+        },
+      });
+      await tx.systemLog.create({
+        data: {
+          level: 'TEACHER_ATTENDANCE',
+          message: `${prefix}${JSON.stringify(snapshot)}`,
+        },
+      });
+    });
+
+    await Promise.all([
+      this.cache.del(`attendance:overview:${schoolId}`),
+      this.cache.delByPrefix(`attendance:teachers:${schoolId}:`),
+      this.cache.delByPrefix(`dashboard:`),
+    ]);
+
+    const presentCount = normalizedRecords.filter(
+      (r) => r.status === TeacherAttendanceStatus.PRESENT,
+    ).length;
+
+    return {
+      message: `Teacher attendance saved for ${normalizedRecords.length} staff member(s)`,
+      date: dateKey,
+      count: normalizedRecords.length,
+      summary: {
+        total: normalizedRecords.length,
+        present: presentCount,
+        absent: normalizedRecords.filter((r) => r.status === TeacherAttendanceStatus.ABSENT).length,
+        late: normalizedRecords.filter((r) => r.status === TeacherAttendanceStatus.LATE).length,
+        excused: normalizedRecords.filter((r) => r.status === TeacherAttendanceStatus.EXCUSED).length,
+      },
+      records: normalizedRecords,
+    };
+  }
+
+  /**
+   * Fetch saved teacher/staff attendance for a single day or date range / month.
+   */
+  async getTeacherAttendance(
+    query: TeacherAttendanceQueryDto,
+    currentUser: { userId: string; role: Role; schoolId?: string },
+  ) {
+    const schoolId = await this.resolveSchoolIdForTeachers(currentUser);
+
+    let startKey: string;
+    let endKey: string;
+    let singleDateKey: string | null = null;
+
+    if (query.month && /^\d{4}-\d{2}$/.test(query.month)) {
+      const [yearStr, monthStr] = query.month.split('-');
+      const year = Number(yearStr);
+      const month = Number(monthStr);
+      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      startKey = `${query.month}-01`;
+      endKey = `${query.month}-${String(lastDay).padStart(2, '0')}`;
+    } else if (query.startDate || query.endDate) {
+      startKey = this.resolveTeacherDateKey(query.startDate || query.endDate);
+      endKey = this.resolveTeacherDateKey(query.endDate || query.startDate);
+    } else {
+      singleDateKey = this.resolveTeacherDateKey(query.date);
+      startKey = singleDateKey;
+      endKey = singleDateKey;
+    }
+
+    if (startKey > endKey) {
+      throw new BadRequestException('startDate must be on or before endDate');
+    }
+
+    const teachers = await this.prisma.teacher.findMany({
+      where: {
+        schoolId,
+        ...(query.teacherId ? { id: query.teacherId } : {}),
+      },
+      select: {
+        id: true,
+        qualification: true,
+        experience: true,
+        user: {
+          select: {
+            firstName: true,
+            lastName: true,
+            email: true,
+          },
+        },
+      },
+      orderBy: [{ user: { firstName: 'asc' } }],
+    });
+
+    const teacherMap = new Map(teachers.map((t) => [t.id, t]));
+
+    const logs = await this.prisma.systemLog.findMany({
+      where: {
+        level: 'TEACHER_ATTENDANCE',
+        message: { startsWith: `[TEACHER_ATTENDANCE|${schoolId}|` },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 500,
+    });
+
+    const snapshotsByDate = new Map<
+      string,
+      ReturnType<AttendanceService['parseTeacherSnapshotLog']>
+    >();
+
+    for (const log of logs) {
+      const parsed = this.parseTeacherSnapshotLog(log.message, schoolId);
+      if (!parsed) continue;
+      if (parsed.date < startKey || parsed.date > endKey) continue;
+      if (!snapshotsByDate.has(parsed.date)) {
+        snapshotsByDate.set(parsed.date, parsed);
+      }
+    }
+
+    const records: Array<{
+      date: string;
+      teacherId: string;
+      name: string;
+      employeeId: string;
+      designation: string;
+      department: string;
+      status: TeacherAttendanceStatus;
+      recordedAt: string;
+    }> = [];
+
+    const statsByTeacher = new Map<
+      string,
+      {
+        teacherId: string;
+        name: string;
+        employeeId: string;
+        designation: string;
+        department: string;
+        totalDays: number;
+        present: number;
+        absent: number;
+        late: number;
+        excused: number;
+      }
+    >();
+
+    for (const teacher of teachers) {
+      statsByTeacher.set(teacher.id, {
+        teacherId: teacher.id,
+        name: `${teacher.user.firstName} ${teacher.user.lastName}`.trim(),
+        employeeId: `TCH-${teacher.id.slice(0, 6).toUpperCase()}`,
+        designation: teacher.qualification || 'Teacher',
+        department: `${teacher.experience ?? 0} yrs exp`,
+        totalDays: 0,
+        present: 0,
+        absent: 0,
+        late: 0,
+        excused: 0,
+      });
+    }
+
+    const sortedDates = Array.from(snapshotsByDate.keys()).sort((a, b) =>
+      b.localeCompare(a),
+    );
+
+    for (const dateKey of sortedDates) {
+      const snapshot = snapshotsByDate.get(dateKey);
+      if (!snapshot) continue;
+
+      for (const rec of snapshot.records) {
+        if (query.teacherId && rec.teacherId !== query.teacherId) continue;
+        const teacher = teacherMap.get(rec.teacherId);
+        if (!teacher) continue;
+
+        const name = `${teacher.user.firstName} ${teacher.user.lastName}`.trim();
+        records.push({
+          date: dateKey,
+          teacherId: teacher.id,
+          name,
+          employeeId: `TCH-${teacher.id.slice(0, 6).toUpperCase()}`,
+          designation: teacher.qualification || 'Teacher',
+          department: `${teacher.experience ?? 0} yrs exp`,
+          status: rec.status,
+          recordedAt: snapshot.recordedAt,
+        });
+
+        const stat = statsByTeacher.get(teacher.id);
+        if (stat) {
+          stat.totalDays += 1;
+          if (rec.status === TeacherAttendanceStatus.PRESENT) stat.present += 1;
+          else if (rec.status === TeacherAttendanceStatus.ABSENT) stat.absent += 1;
+          else if (rec.status === TeacherAttendanceStatus.LATE) stat.late += 1;
+          else if (rec.status === TeacherAttendanceStatus.EXCUSED) stat.excused += 1;
+        }
+      }
+    }
+
+    const totalRecords = records.length;
+    const present = records.filter((r) => r.status === TeacherAttendanceStatus.PRESENT).length;
+    const absent = records.filter((r) => r.status === TeacherAttendanceStatus.ABSENT).length;
+    const late = records.filter((r) => r.status === TeacherAttendanceStatus.LATE).length;
+    const excused = records.filter((r) => r.status === TeacherAttendanceStatus.EXCUSED).length;
+
+    const byTeacher = Array.from(statsByTeacher.values()).map((stat) => {
+      const rate =
+        stat.totalDays > 0
+          ? Number(((stat.present / stat.totalDays) * 100).toFixed(1))
+          : 0;
+      return {
+        ...stat,
+        leaves: stat.absent + stat.excused,
+        attendanceRate: rate,
+      };
+    });
+
+    return {
+      date: singleDateKey || endKey,
+      startDate: startKey,
+      endDate: endKey,
+      saved: snapshotsByDate.size > 0,
+      summary: {
+        totalTeachers: teachers.length,
+        totalRecords,
+        present,
+        absent,
+        late,
+        excused,
+        attendanceRate:
+          totalRecords > 0
+            ? Number(((present / totalRecords) * 100).toFixed(1))
+            : 0,
+      },
+      records,
+      byTeacher,
+    };
   }
 }

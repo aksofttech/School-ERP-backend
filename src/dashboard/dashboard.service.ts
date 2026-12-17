@@ -1,6 +1,8 @@
-import { Injectable, ForbiddenException } from '@nestjs/common';
+import { Injectable, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CACHE_TTL, RedisCacheService } from '../common/cache/redis-cache.service';
+import { R2StorageService } from '../common/storage/r2-storage.service';
+import { loadHomeworkAttachmentsMap } from '../common/utils/homework-attachments.util';
 import { Role, AttendanceStatus, FeeStatus, DayOfWeek, NoticeAudience, NoticeStatus } from '@prisma/client';
 
 @Injectable()
@@ -8,6 +10,7 @@ export class DashboardService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly cache: RedisCacheService,
+    @Optional() private readonly r2Storage?: R2StorageService,
   ) {}
 
   /**
@@ -346,6 +349,12 @@ export class DashboardService {
       },
     });
 
+    const teacherHwAttMap = await loadHomeworkAttachmentsMap(
+      this.prisma,
+      upcomingHomework.map((h) => h.id),
+      this.r2Storage,
+    );
+
     return {
       teacher: {
         id: teacher.id,
@@ -370,15 +379,20 @@ export class DashboardService {
         subject: s.subject.name,
         room: s.room || 'Room 102',
       })),
-      upcomingHomework: upcomingHomework.map((h) => ({
-        id: h.id,
-        title: h.title,
-        dueDate: h.dueDate,
-        class: h.class.name,
-        classId: h.classId,
-        subject: h.subject.name,
-        description: h.description,
-      })),
+      upcomingHomework: upcomingHomework.map((h) => {
+        const attachments = teacherHwAttMap.get(h.id) || [];
+        return {
+          id: h.id,
+          title: h.title,
+          dueDate: h.dueDate,
+          class: h.class.name,
+          classId: h.classId,
+          subject: h.subject.name,
+          description: h.description,
+          attachments,
+          attachmentUrl: attachments[0]?.url || null,
+        };
+      }),
       gradeAnalytics,
       recentNotices: recentNotices.map((n) => ({
         id: n.id,
@@ -508,6 +522,12 @@ export class DashboardService {
       },
     });
 
+    const studentHwAttMap = await loadHomeworkAttachmentsMap(
+      this.prisma,
+      homework.map((h) => h.id),
+      this.r2Storage,
+    );
+
     return {
       studentId: student.id,
       statistics: {
@@ -515,7 +535,14 @@ export class DashboardService {
         pendingHomework: homework.length,
         examsUpcoming: 0, // Could be count of future exams
       },
-      homework,
+      homework: homework.map((h) => {
+        const attachments = studentHwAttMap.get(h.id) || [];
+        return {
+          ...h,
+          attachments,
+          attachmentUrl: attachments[0]?.url || null,
+        };
+      }),
       recentAttendance: attendanceRecords.slice(0, 5),
       todaySchedule: todaySchedule.map((s) => ({
         id: s.id,
@@ -608,6 +635,12 @@ export class DashboardService {
       },
     });
 
+    const parentHwAttMap = await loadHomeworkAttachmentsMap(
+      this.prisma,
+      homeworkTasks.map((h) => h.id),
+      this.r2Storage,
+    );
+
     // Get school notices
     const recentNotices = await this.prisma.notice.findMany({
       where: {
@@ -696,14 +729,19 @@ export class DashboardService {
         })),
         examResults: formattedExamResults,
         examAverage: examAvg,
-        homeworkTasks: childHomework.map((h) => ({
-          id: h.id,
-          title: h.title,
-          description: h.description,
-          dueDate: h.dueDate,
-          subject: h.subject.name,
-          class: h.class.name,
-        })),
+        homeworkTasks: childHomework.map((h) => {
+          const attachments = parentHwAttMap.get(h.id) || [];
+          return {
+            id: h.id,
+            title: h.title,
+            description: h.description,
+            dueDate: h.dueDate,
+            subject: h.subject.name,
+            class: h.class.name,
+            attachments,
+            attachmentUrl: attachments[0]?.url || null,
+          };
+        }),
         avatar: `https://api.dicebear.com/7.x/avataaars/webp?seed=${child.user.firstName}&size=96`,
       };
     });
@@ -731,14 +769,19 @@ export class DashboardService {
       averageAttendanceRate: childrenData.length > 0
         ? Math.round(childrenData.reduce((sum, c) => sum + c.attendanceRate, 0) / childrenData.length)
         : 0,
-      recentActivities: homeworkTasks.map((act) => ({
-        id: act.id,
-        type: 'Homework Assignment',
-        title: act.title,
-        detail: `Assigned for ${act.class.name} (${act.subject.name})`,
-        dueDate: act.dueDate,
-        date: act.createdAt,
-      })),
+      recentActivities: homeworkTasks.map((act) => {
+        const attachments = parentHwAttMap.get(act.id) || [];
+        return {
+          id: act.id,
+          type: 'Homework Assignment',
+          title: act.title,
+          detail: `Assigned for ${act.class.name} (${act.subject.name})`,
+          dueDate: act.dueDate,
+          date: act.createdAt,
+          attachments,
+          attachmentUrl: attachments[0]?.url || null,
+        };
+      }),
       recentNotices: recentNotices.map((n) => ({
         id: n.id,
         title: n.title,
@@ -953,9 +996,11 @@ export class DashboardService {
           color: 'emerald',
         },
         {
-          name: 'File Storage Service',
+          name: this.r2Storage?.isEnabled()
+            ? 'Cloudflare R2 Object Storage'
+            : 'File Storage Service',
           status: 'Active',
-          latency: 'Ready',
+          latency: this.r2Storage?.isEnabled() ? 'R2 Ready' : 'Ready',
           color: 'emerald',
         },
       ],

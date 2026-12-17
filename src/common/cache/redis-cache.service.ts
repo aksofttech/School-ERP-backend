@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
+import { resolveRedisOptions } from './redis-config';
 
 /**
  * Standard cache TTL presets (in seconds) within the 5-15 minute target window.
@@ -37,27 +38,24 @@ export class RedisCacheService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const host = this.configService.get<string>('REDIS_HOST') || '127.0.0.1';
-    const port = Number(this.configService.get('REDIS_PORT')) || 6379;
-    const password = this.configService.get<string>('REDIS_PASSWORD') || undefined;
-    const db = Number(this.configService.get('REDIS_DB')) || 0;
+    const redisOpts = resolveRedisOptions(this.configService);
+    const hostLabel = `${redisOpts.host}:${redisOpts.port}`;
 
     try {
       this.client = new Redis({
-        host,
-        port,
-        password: password || undefined,
-        db,
+        ...redisOpts,
         lazyConnect: true,
-        connectTimeout: 1500,
+        connectTimeout: 5000,
         maxRetriesPerRequest: 1,
         enableOfflineQueue: false,
-        retryStrategy: (times) => (times <= 2 ? 1000 : null),
+        retryStrategy: (times) => (times <= 3 ? Math.min(times * 500, 2000) : null),
       });
 
       this.client.on('ready', () => {
         this.isRedisConnected = true;
-        this.logger.log(`Connected to Redis cache (${host}:${port}, db ${db})`);
+        this.logger.log(
+          `Connected to Redis cache (${hostLabel}, db ${redisOpts.db ?? 0}${redisOpts.tls ? ', TLS' : ''})`,
+        );
       });
 
       this.client.on('close', () => {
@@ -74,7 +72,7 @@ export class RedisCacheService implements OnModuleInit, OnModuleDestroy {
       await this.client.connect();
     } catch (err: any) {
       this.logger.warn(
-        `Redis unavailable (${host}:${port}): ${err?.message || 'connection skipped'}. Using in-memory TTL fallback.`,
+        `Redis unavailable (${hostLabel}): ${err?.message || 'connection skipped'}. Using in-memory TTL fallback.`,
       );
       this.isRedisConnected = false;
     }
